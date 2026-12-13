@@ -77,6 +77,8 @@ export class AppState {
   codexTracked = $state(false)
   /** 从「本版改动」弹窗点进来：图鉴切到「版本」 */
   codexVersion = $state(false)
+  /** 从详情点「在图谱中查看」：图鉴切到「图谱」并聚焦对应干员或盟约 */
+  codexGraph = $state<{ kind: 'operator'; name: string } | { kind: 'covenant'; id: string } | null>(null)
   lineupView = $state<LineupView>('target')
   /** 详情是一叠面板（SA-14）：面板里点干员、盟约、装备压一层，关闭只关最上面一层 */
   detailStack = $state<Detail[]>([])

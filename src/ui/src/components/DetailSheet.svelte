@@ -43,6 +43,11 @@
   const showEq = (name: string) => app.pushDetail({ kind: 'equipment', name })
   const showOp = (name: string) => app.pushDetail({ kind: 'operator', name })
   const showCov = (id: string) => app.pushDetail({ kind: 'covenant', id })
+  const openGraph = (target: { kind: 'operator'; name: string } | { kind: 'covenant'; id: string }) => {
+    app.codexGraph = target
+    app.setTab('codex')
+    if (!app.workbench) closeAll()
+  }
   const showOpMenu = (event: MouseEvent, name: string) => openMenu(event, operatorMenu(name, () => showOp(name)))
   const showCovMenu = (event: MouseEvent, id: string) => openMenu(event, covenantMenu(id, () => showCov(id)))
   // 我的默认（v0.7.0）：加干员进阵容时按这个预填，已存的阵容不变
@@ -158,6 +163,9 @@
           {#if mc?.incomplete}<span class="warn">本局有所含干员被禁用</span>{/if}
           <button class="favbtn" class:fav={app.focusCovs.has(c.id)} onclick={() => app.toggleFocusCov(c.id)}>
             <Icon name={app.focusCovs.has(c.id) ? 'heartFill' : 'heart'} size={13} />{app.focusCovs.has(c.id) ? '已特别关注' : '特别关注'}
+          </button>
+          <button class="favbtn" onclick={() => openGraph({ kind: 'covenant', id: c.id })}>
+            <Icon name="focus" size={13} />在图谱中查看
           </button>
         </div>
       </div>
@@ -320,6 +328,9 @@
         </button>
         <button class:bad={banned} onclick={() => app.toggleBanned(o.name)}>
           <Icon name="forbid" size={13} />{banned ? '解除本局禁用' : '标记本局禁用'}
+        </button>
+        <button onclick={() => openGraph({ kind: 'operator', name: o.name })}>
+          <Icon name="focus" size={13} />在图谱中查看
         </button>
       </div>
     {:else if d.kind === 'equipment'}

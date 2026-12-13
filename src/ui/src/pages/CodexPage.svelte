@@ -1,6 +1,6 @@
 <script module lang="ts">
   // 筛选条件和子页放在模块里：切到别的顶栏标签页（本页被卸载）再回来时还在（SA-31，只在这次运行里）
-  type Kind = 'operator' | 'equipment' | 'strategy' | 'boss' | 'bounty' | 'tips' | 'version'
+  type Kind = 'operator' | 'graph' | 'equipment' | 'strategy' | 'boss' | 'bounty' | 'tips' | 'version'
   let kind = $state<Kind>('operator')
   let q = $state('')
   let tiers = $state<number[]>([])
@@ -54,6 +54,7 @@
   import { cubicOut } from 'svelte/easing'
   import VersionLog from '../components/VersionLog.svelte'
   import TipsView from '../components/TipsView.svelte'
+  import SynergyGraph from '../components/SynergyGraph.svelte'
   import { tips } from '../lib/tips.svelte'
   import { gameVersions } from '../lib/game-versions'
   import { ROLES } from '../lib/roles'
@@ -63,6 +64,7 @@
   // 策略只有名字、发起者和一句效果，做成列表直接看全，本局策略排最前
   const kinds: { id: Kind; label: string; count?: number }[] = [
     { id: 'operator', label: '干员', count: app.catalog.operators.length },
+    { id: 'graph', label: '图谱' },
     { id: 'equipment', label: '装备', count: app.catalog.equipment.length },
     { id: 'strategy', label: '策略', count: app.catalog.strategies.length },
     { id: 'boss', label: '首领', count: app.catalog.bosses.length },
@@ -118,6 +120,10 @@
     if (!app.codexVersion) return
     app.codexVersion = false
     kind = 'version'
+  })
+  // 从详情点「在图谱中查看」：切到图谱页，具体聚焦目标由 SynergyGraph 消费
+  $effect(() => {
+    if (app.codexGraph) kind = 'graph'
   })
   const incompleteNames = $derived(new Set(roster.incomplete.map((o) => o.name)))
 
@@ -178,11 +184,11 @@
   const filtered = $derived(tiers.length + bonds.length + timings.length + roles.length + +noCore + (onlyTracked ? 1 : 0) + (onlyFocus ? 1 : 0) + (hideBanned ? 1 : 0) + (onlyIncomplete ? 1 : 0) + (cat ? 1 : 0) + (q ? 1 : 0) + (bKind ? 1 : 0) + (bCoin !== null ? 1 : 0))
 </script>
 
-<div class="page">
+<div class="page" class:graph={kind === 'graph'}>
   <!-- 只让类型切换和搜索吸顶，筛选条件随页面滚走，免得占掉半屏 -->
   <div class="top" bind:clientHeight={topH}>
     <Seg items={kinds} value={kind} onchange={pick} height={26} />
-    {#if kind !== 'version' && kind !== 'tips'}
+    {#if kind !== 'version' && kind !== 'tips' && kind !== 'graph'}
     <div class="search">
       <span class="si"><Icon name="search" size={15} /></span>
       <input bind:value={q} placeholder={kind === 'operator' ? '搜索干员' : kind === 'equipment' ? '搜索装备' : kind === 'boss' ? '搜索首领' : kind === 'bounty' ? '搜索悬赏或敌人' : '搜索策略、发起者或效果'} />
@@ -193,8 +199,10 @@
     {/if}
   </div>
   {#key kind}
-  <div in:fly={{ x: 24 * dir, duration: 220, easing: cubicOut }}>
-  {#if kind === 'version'}
+  <div class:graphBody={kind === 'graph'} in:fly={{ x: 24 * dir, duration: 220, easing: cubicOut }}>
+  {#if kind === 'graph'}
+    <SynergyGraph />
+  {:else if kind === 'version'}
     <VersionLog />
   {:else if kind === 'tips'}
     <TipsView />
@@ -530,6 +538,27 @@
   }
   .page {
     padding: 0 10px 24px;
+  }
+  /* 只让图谱撑满主滚动区，给顶栏和图鉴页签留出实际高度。 */
+  :global(main > div):has(> .page.graph),
+  .page.graph {
+    height: 100%;
+  }
+  .page.graph {
+    display: flex;
+    flex-direction: column;
+    padding-bottom: 10px;
+  }
+  .graph .top {
+    flex: none;
+  }
+  .graphBody {
+    flex: 1;
+  }
+  @container (max-width: 500px) {
+    .top :global(.seg em) {
+      display: none;
+    }
   }
   .filters {
     display: flex;
