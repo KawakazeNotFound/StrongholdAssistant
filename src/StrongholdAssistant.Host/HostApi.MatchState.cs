@@ -104,6 +104,7 @@ public sealed partial class HostApi
             var position = u.Source == "inferred" ? "inferred" : "read";
             return new() { Zone = TextFact(u.Zone, position), Col = NumberFact(u.Col, position), Row = NumberFact(u.Row, position),
                 Operator = MatchFact<MatchEntity?>.Of(op, source), Tier = NumberFact(u.Tier, position), Elite = BoolFact(u.Elite),
+                Dir = TextFact(u.Dir, position),
                 Equipment = ListFact(u.Equipment?.Select(e => new MatchEquipment { Id = Entity(e.Name).Id,
                     Name = TextFact(e.Name), Elite = BoolFact(e.Elite) }).ToArray()) };
         }
@@ -152,7 +153,7 @@ public sealed partial class HostApi
             Covenants = ListFact(covenants.Length == 0 ? null : covenants),
             Hp = NumberFact(!covered.HasValue && hp?.Round == round ? hp?.Hp : null),
             Money = NumberFact(covered.HasValue ? covered.Value.Money : rest?.Economy.Money ?? economy?.Money),
-            Level = NumberFact(rest?.Economy.Level ?? economy?.Level),
+            Level = NumberFact(rest?.Economy.Level ?? economy?.Level ?? _lastKnownShopLevel),
             Frozen = BoolFact(rest?.Economy.Frozen), RefreshCost = NumberFact(rest?.Economy.RefreshCost),
             UpgradeProgress = NumberFact(rest?.Economy.UpgradeProgress),
             UpgradeCost = NumberFact(rest?.Economy.UpgradeCost ?? economy?.UpgradeCost),

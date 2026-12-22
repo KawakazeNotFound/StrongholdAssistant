@@ -11,6 +11,7 @@ public sealed partial class HostApi
     private RoundEnemyReader _roundEnemyReader = null!;
     private CovenantBarReader _covenantBarReader = null!;
     private DateTimeOffset _covenantReadAt = DateTimeOffset.MinValue;
+    private DateTimeOffset _modeReadAt = DateTimeOffset.MinValue;
     private int? _covenantReadRound;
     private (string? Match, int? Round) _enemyReadKey;
     private int _matchReadingGeneration;
@@ -86,6 +87,40 @@ public sealed partial class HostApi
             if (generation == _matchReadingGeneration && match == _activeRecord && id != null)
                 ApplyRecognizedStrategy(id);
         }
+        // 中途接管未经过开局信息页时，在休整期左上角单次识别对局模式（如「规程等级15」），成功后本局不再重复 OCR。
+        if (reading is { IsRest: true } && Match.Mode is null && _modes.Length > 0 && _informationDetector is not null)
+        {
+            bool shouldReadMode;
+            lock (_historyGate)
+            {
+                var now = DateTimeOffset.UtcNow;
+                shouldReadMode = Match.Mode is null && now - _modeReadAt >= TimeSpan.FromSeconds(4);
+                if (shouldReadMode) _modeReadAt = now;
+            }
+            if (shouldReadMode)
+            {
+                var detectedMode = await _informationDetector.ReadModeAsync(frame, width, height, _modes);
+                if (detectedMode is not null)
+                {
+                    bool updated = false;
+                    lock (_historyGate)
+                    {
+                        if (generation == _matchReadingGeneration && match == _activeRecord && Match.Mode is null)
+                        {
+                            Match = Match with { Mode = detectedMode };
+                            updated = true;
+                        }
+                    }
+                    if (updated)
+                    {
+                        AppLogger.Info("Match", $"休整期左上角识别到本局模式：{detectedMode.Name} ({detectedMode.Id})");
+                        ScheduleStrategyAdvice();
+                        RefreshBoardRoutes();
+                        Changed?.Invoke("match", Match);
+                    }
+                }
+            }
+        }
     }
 
     public async Task ObserveEnemyFrameAsync(byte[] frame, EconomyReading reading)
@@ -112,6 +147,7 @@ public sealed partial class HostApi
         _enemyReadKey = default;
         _roundEnemyOrder.Clear();
         _covenantReadAt = DateTimeOffset.MinValue;
+        _modeReadAt = DateTimeOffset.MinValue;
         _covenantReadRound = null;
         _enemyPanelSeen = _enemyPanelRead = 0;
         Match = Match with { CovenantBar = [], AdaptAdvice = null };

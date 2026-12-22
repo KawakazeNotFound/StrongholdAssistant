@@ -41,9 +41,15 @@ public sealed partial class HostApi
     private int? _fieldRestRound;
     private bool _lastDetailVisible;
     private long _fieldSurfaceGeneration;
+    private int? _pendingDeployCandidate;
+    private long _lastAutoCollapseScanTicks;
+    private DateTimeOffset _lastControlActionCompletedAt;
+    private const int AutoCollapseScanCooldownMs = 2500;
     private readonly AlphaArkFieldThrottle _alphaArkFieldThrottle = new();
     private readonly AlphaArkRoundMemory _alphaArkRoundMemory = new();
     private int _alphaArkDeploySyncInFlight;
+    private Task _alphaArkFieldScanTask = Task.CompletedTask;
+    internal Task PendingAlphaArkFieldScan => Volatile.Read(ref _alphaArkFieldScanTask);
 
     internal static bool ShouldRunAlphaArkFieldScan(
         int? fieldRound,
@@ -72,6 +78,23 @@ public sealed partial class HostApi
     private SpriteModelMatcher? _fieldSpriteModel;
     public event Action<FieldState?, FieldOverlayGeometry?>? FieldOverlayChanged;
     private FieldOverlayGeometry? _fieldOverlayGeometry;
+    private sealed record CachedFieldGeometry(FieldOverlayGeometry Geometry, int Width, int Height, int? Round, DateTimeOffset At);
+    private CachedFieldGeometry? _latestExpandedGeometry, _latestCollapsedGeometry;
+    private DateTimeOffset _lastRealFieldObservedAt;
+
+    internal FieldOverlayGeometry? GetFreshFieldGeometry(int width, int height, bool shopOpen, int? round)
+    {
+        lock (_fieldGate)
+        {
+            var cached = shopOpen ? _latestExpandedGeometry : _latestCollapsedGeometry;
+            if (cached is null) return null;
+            if (cached.Width != width || cached.Height != height) return null;
+            if (round.HasValue && cached.Round.HasValue && cached.Round != round) return null;
+            if (DateTimeOffset.UtcNow - cached.At > TimeSpan.FromMinutes(3)) return null;
+            if (cached.Geometry.Camera is { } cam && (cam == BoardCamera.Expanded) != shopOpen) return null;
+            return cached.Geometry;
+        }
+    }
 
     internal void HideFieldOverlay()
     {
@@ -115,8 +138,7 @@ public sealed partial class HostApi
         _fieldReader?.Dispose();
         _fieldReader = new(directory, ocr, _operators.Select(o => o.Name));
         _fieldTracker.ConfigureSummons(SummonCatalog.Load(directory));
-        using var maps = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "garrison_maps.json")));
-        _fieldTracker.ConfigureMaps(ASPAssistant.Core.Placement.GarrisonBoardStore.Parse(maps.RootElement));
+        _fieldTracker.ConfigureMaps(_placementAdapter.Board);
         _fieldSprites?.Dispose();
         _fieldSpriteModel?.Dispose();
         _fieldSpriteModel = new(Path.Combine(directory, "sprite-model.onnx"), Path.Combine(directory, "sprite-model-classes.json"));
@@ -151,26 +173,57 @@ public sealed partial class HostApi
         bool promoBanner = PromoBannerVisible?.Invoke() == true;
         bool detailVisible = DetailVisible?.Invoke() == true;
         bool boardSurface = mainScreen || promoBanner;
+        bool leftDetail = false;
         lock (_fieldGate)
         {
             if (detailVisible != _lastDetailVisible)
             {
+                leftDetail = _lastDetailVisible && !detailVisible;
                 _lastDetailVisible = detailVisible;
                 _fieldSurfaceGeneration++;
             }
         }
-        bool advice = AdviceMode && adviceSurface && !detailVisible && boardSurface
+        // 玩家手动拖动、卖备战席、穿装备或点选干员后会先出现详情面板再关闭；
+        // 退出详情时主动放开场上扫描节流，确保人工操作后立刻重扫同步棋盘与模型建议。
+        if (leftDetail && alphaArkEngine && economy is { IsRest: true })
+            _alphaArkFieldThrottle.InvalidateScan();
+        bool autoShopTransition = Volatile.Read(ref _autoShopTransitionInFlight) != 0;
+        bool advice = AdviceMode && adviceSurface && !detailVisible && !autoShopTransition && boardSurface
             && fieldShopVisible
             && economy is { IsRest: true };
-        bool alphaArkRest = AdviceMode && adviceSurface && !detailVisible && boardSurface && economy is { IsRest: true } && alphaArkEngine;
+        bool alphaArkRest = AdviceMode && adviceSurface && !detailVisible && !autoShopTransition && boardSurface && economy is { IsRest: true } && alphaArkEngine;
         bool alphaArkFreeze = AdviceMode && alphaArkEngine && economy is { IsRest: true }
-            && (detailVisible || !adviceSurface || !boardSurface);
+            && (detailVisible || !adviceSurface || !boardSurface || autoShopTransition);
         await ObserveBoardTurn(frame, at, economy, mainScreen, fieldShopVisible, shop);
         // 命令等待首份结果时消费下一张正常扫描的休整帧；自动认人设置可以保持关闭。
         bool requested;
         lock (_fieldGate) requested = _fieldReader != null && _nextField != null && economy is { IsRest: true } && mainScreen;
-        int? remainingDeploy = economy?.RemainingDeploy;
-        bool deployChanged = alphaArkEngine && _alphaArkFieldThrottle.IsDeployChanged(remainingDeploy);
+        int? rawRemainingDeploy = economy?.RemainingDeploy;
+        // 防止单帧 OCR 噪点造成 remainingDeploy 抖动并反复触发收店全盘重扫：
+        // 若与上次已扫描值不同，需连续 2 帧一致（或刚在 2.5s 内执行过动作）才认定为真实变化。
+        int? remainingDeploy = rawRemainingDeploy;
+        bool deployChanged = false;
+        if (alphaArkEngine && rawRemainingDeploy is int rd)
+        {
+            if (_alphaArkFieldThrottle.IsDeployChanged(rd))
+            {
+                bool recentAction = (DateTimeOffset.UtcNow - _lastControlActionCompletedAt).TotalMilliseconds <= 2500;
+                if (recentAction || _pendingDeployCandidate == rd)
+                {
+                    deployChanged = true;
+                    _pendingDeployCandidate = null;
+                }
+                else
+                {
+                    _pendingDeployCandidate = rd;
+                    remainingDeploy = null;
+                }
+            }
+            else
+            {
+                _pendingDeployCandidate = null;
+            }
+        }
         bool deploySyncPending = alphaArkEngine && (deployChanged || Volatile.Read(ref _alphaArkDeploySyncInFlight) != 0);
         bool finalLocked;
         lock (_fieldGate)
@@ -200,10 +253,18 @@ public sealed partial class HostApi
         {
             Volatile.Write(ref _alphaArkShopCurrentlyOpen, true);
         }
+        if (autoShopTransition && !requested) return;
         if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice && !alphaArkRest && !alphaArkFreeze) return;
         if ((advice || alphaArkRest) && alphaArkEngine && !Settings.Collect && !requested)
         {
-            // Fire AlphaArk immediately without waiting ~2.1s for board/bench OCR, unless remainingDeploy just changed and Field is stale.
+            MatchState? previousShop;
+            int previousRefreshes;
+            lock (_fieldGate)
+            {
+                if (at < _actionsAppliedAt) return;
+                previousShop = _countedShop;
+                previousRefreshes = _shopRefreshes;
+            }
             if (advice)
             {
                 if (deploySyncPending && !finalLocked)
@@ -215,29 +276,58 @@ public sealed partial class HostApi
                 ? string.Join("|", shop.OrderBy(c => c.SlotIndex).Select(c => $"{c.SlotIndex}:{c.Name}"))
                 : "collapsed";
             long nowTicks = Environment.TickCount64;
+            lock (_fieldGate)
+            {
+                // 使用 CountShop 的货架转换判定。漏读、已购或复合消费无法证明是纯刷新。
+                bool refreshOnly = advice && !promoBanner && _alphaArkShopStable
+                    && _shopRefreshes == previousRefreshes + 1 && previousShop is not null
+                    && _countedShop is { } current && previousShop.Round.Value == current.Round.Value
+                    && current.Round.Value == economy?.Round && current.Money.Value == economy?.Money
+                    && previousShop.Level.Value == current.Level.Value
+                    && previousShop.RefreshCost.Value is int cost
+                    && previousShop.Money.Value - current.Money.Value == cost
+                    && current.Shop.Length > 0 && current.Shop.All(slot => slot.Bought.Value == false);
+                _alphaArkFieldThrottle.ObserveShop(shopKey, economy?.Money,
+                    refreshOnly ? previousShop?.Money.Value : null);
+            }
             bool needFieldScan = _alphaArkFieldThrottle.ShouldScan(
-                Field?.Round, economy?.Round, shopKey, remainingDeploy, nowTicks);
-            if (_fieldReader is null || !needFieldScan || !await _fieldScanGate.WaitAsync(0)) return;
-            _alphaArkFieldThrottle.RecordScan(shopKey, remainingDeploy, nowTicks);
+                Field?.Round, economy?.Round, shopKey, remainingDeploy, nowTicks, economy?.Money);
+            if (needFieldScan && fieldShopVisible && !deployChanged && Field?.Round == economy?.Round)
+            {
+                long lastCollapse = Volatile.Read(ref _lastAutoCollapseScanTicks);
+                if (lastCollapse != 0 && nowTicks - lastCollapse < AutoCollapseScanCooldownMs)
+                    needFieldScan = false;
+            }
+            if (_fieldReader is null || !needFieldScan || (fieldShopVisible && (promoBanner || !CanAutoToggleShop()))
+                || !await _fieldScanGate.WaitAsync(0)) return;
             if (deployChanged) Volatile.Write(ref _alphaArkDeploySyncInFlight, 1);
-            var frameCopy = (byte[])frame.Clone();
-            var shopCopy = shop.ToArray();
             long startShopVersion = Volatile.Read(ref _shopStateVersion);
             long startSurfaceGeneration;
             lock (_fieldGate) startSurfaceGeneration = _fieldSurfaceGeneration;
-            bool scanAdvice = advice;
-            bool scanShopVisible = fieldShopVisible;
-            _ = Task.Run(async () =>
+            double? shopUiScale = _shopReader?.UiScale;
+            Volatile.Write(ref _alphaArkFieldScanTask, Task.Run(async () =>
             {
                 try
                 {
-                    await ReadFieldCoreAsync(frameCopy, at, economy, mainScreen, scanShopVisible, shopCopy, false, false,
-                        expectedShopVersion: startShopVersion, expectedSurfaceGeneration: startSurfaceGeneration);
-                    if (Volatile.Read(ref _shopStateVersion) != startShopVersion)
+                    byte[] scanFrame = frame;
+                    var scanAt = at;
+                    if (fieldShopVisible)
                     {
-                        _alphaArkFieldThrottle.InvalidateScan();
-                        return;
+                        Volatile.Write(ref _autoShopTransitionInFlight, 1);
+                        var collapsedFrame = await TrySetShopOpenForAutoAsync(
+                            wantOpen: false, shopUiScale, knownCurrentlyOpen: true, CancellationToken.None);
+                        Volatile.Write(ref _lastAutoCollapseScanTicks, Environment.TickCount64);
+                        if (collapsedFrame is null) return;
+                        Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
+                        scanFrame = collapsedFrame;
+                        scanAt = DateTimeOffset.UtcNow;
+                        if (scanAt < at) scanAt = at;
                     }
+                    _alphaArkFieldThrottle.RecordScan(shopKey, remainingDeploy, nowTicks, economy?.Money);
+                    var accepted = await ReadFieldCoreAsync(scanFrame, scanAt, economy, mainScreen, shopVisible: false,
+                        shop: [], force: false, expectedShopVersion: startShopVersion,
+                        expectedSurfaceGeneration: startSurfaceGeneration, requireComplete: true);
+                    bool shopOrSurfaceInvalidated = accepted is null || Volatile.Read(ref _shopStateVersion) != startShopVersion;
                     bool nowFrozen;
                     int? latestRemainingDeploy;
                     lock (_fieldGate)
@@ -245,17 +335,45 @@ public sealed partial class HostApi
                         nowFrozen = _fieldSurfaceGeneration != startSurfaceGeneration || _lastDetailVisible;
                         latestRemainingDeploy = _matchRest?.Economy.RemainingDeploy;
                     }
-                    if (nowFrozen)
+                    bool invalidated = shopOrSurfaceInvalidated || nowFrozen || _alphaArkFieldThrottle.IsDeployChanged(latestRemainingDeploy);
+                    if (invalidated) _alphaArkFieldThrottle.InvalidateScan();
+                    else _alphaArkFieldThrottle.CommitScan();
+                    if (fieldShopVisible)
                     {
-                        _alphaArkFieldThrottle.InvalidateScan();
-                        return;
+                        MatchState latestState;
+                        int? freeRefreshCount;
+                        lock (_fieldGate)
+                        {
+                            latestState = GetMatchState();
+                            freeRefreshCount = _matchRest?.Economy.FreeRefreshCount ?? economy?.FreeRefreshCount;
+                        }
+                        bool finishedSpending = IsFinishedSpending(latestState, freeRefreshCount);
+                        if (!finishedSpending)
+                        {
+                            var expandedFrame = await TrySetShopOpenForAutoAsync(
+                                wantOpen: true, shopUiScale, knownCurrentlyOpen: false, CancellationToken.None);
+                            Volatile.Write(ref _alphaArkShopCurrentlyOpen, expandedFrame is not null);
+                            if (expandedFrame is not null)
+                            {
+                                // 丢弃展开动画期间抓到的旧帧（可见卡片=False），避免误触发二次收放抖动。
+                                lock (_fieldGate) _actionsAppliedAt = DateTimeOffset.UtcNow;
+                            }
+                            Volatile.Write(ref _autoShopTransitionInFlight, 0);
+                            if (expandedFrame is not null) _controlScanner?.RequestImmediateScan();
+                            if (!invalidated)
+                                _ = expandedFrame is not null ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
+                        }
+                        else
+                        {
+                            Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
+                            Volatile.Write(ref _autoShopTransitionInFlight, 0);
+                            if (!invalidated) _ = UpdateCollapsedAlphaArkPlacementAsync();
+                        }
                     }
-                    if (_alphaArkFieldThrottle.IsDeployChanged(latestRemainingDeploy))
+                    else if (!invalidated)
                     {
-                        _alphaArkFieldThrottle.InvalidateScan();
-                        return;
+                        _ = UpdateCollapsedAlphaArkPlacementAsync();
                     }
-                    _ = scanAdvice ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
                 }
                 catch (Exception ex)
                 {
@@ -264,10 +382,16 @@ public sealed partial class HostApi
                 }
                 finally
                 {
+                    Volatile.Write(ref _autoShopTransitionInFlight, 0);
                     Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
                     _fieldScanGate.Release();
                 }
-            });
+            }));
+            return;
+        }
+        if (mainScreen && !detailVisible && fieldShopVisible && !Settings.FieldAuto && !Settings.Collect && !requested && Settings.Control.AutoPlacement)
+        {
+            if (advice) _ = UpdateShopAdviceAsync();
             return;
         }
         if (_fieldReader is null || !await _fieldScanGate.WaitAsync(0)) return;
@@ -279,43 +403,139 @@ public sealed partial class HostApi
         finally { _fieldScanGate.Release(); }
     }
 
-    public async Task<FieldState> RecognizeFieldFrameAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
-        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop)
+    public Task<FieldState> RecognizeFieldFrameAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
+        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop) =>
+        RecognizeFieldFrameAsync(frame, at, economy, mainScreen, shopVisible, shop, allowShopToggleDuringControl: false);
+
+    internal async Task<FieldState> RecognizeFieldFrameAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
+        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, bool allowShopToggleDuringControl,
+        Action<byte[], DateTimeOffset>? onScanFrame = null)
     {
         if (economy is not { IsRest: true } || !mainScreen)
             throw new RecognitionException("现在不在休整期的棋盘画面，先关掉干员详情等面板、回到棋盘再点");
         using (FieldRecognitionTiming.Measure("fieldWait")) await _fieldScanGate.WaitAsync();
+        bool collapsedForScan = false;
+        double? shopUiScale = _shopReader?.UiScale;
         try
         {
-            lock (_fieldGate) _alphaArkFinalLock = null;
-            await ReadFieldCoreAsync(frame, at, economy, mainScreen, shopVisible, shop, true);
-            if (Settings.ShopAdvice && AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
-                _ = shopVisible ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
-            return Field!;
+            byte[] scanFrame = frame;
+            DateTimeOffset scanAt = at;
+            bool scanShopVisible = shopVisible;
+            IReadOnlyList<ShopItem> scanShop = shop;
+            if (shopVisible)
+            {
+                if (CanToggleShopForFieldScan(allowDuringControl: allowShopToggleDuringControl, allowManualRequest: true))
+                {
+                    Volatile.Write(ref _autoShopTransitionInFlight, 1);
+                    var collapsedFrame = await TrySetShopOpenForAutoAsync(
+                        wantOpen: false, shopUiScale, knownCurrentlyOpen: true, CancellationToken.None,
+                        allowDuringControl: allowShopToggleDuringControl, allowManualRequest: true);
+                    if (collapsedFrame is not null)
+                    {
+                        collapsedForScan = true;
+                        scanFrame = collapsedFrame;
+                        scanAt = DateTimeOffset.UtcNow;
+                        if (scanAt < at) scanAt = at;
+                        scanShopVisible = false;
+                        scanShop = [];
+                        Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
+                        lock (_fieldGate) _actionsAppliedAt = scanAt;
+                    }
+                    else
+                    {
+                        throw new RecognitionException("未能确认收起商店，请待画面稳定后重新识别");
+                    }
+                }
+                if (scanShopVisible && allowShopToggleDuringControl)
+                    throw new RecognitionException("识别干员前必须先收起商店展示完整棋盘（展开商店会遮挡棋盘第一排）");
+            }
+            var recognized = await ReadFieldCoreAsync(scanFrame, scanAt, economy, mainScreen, scanShopVisible, scanShop,
+                force: true, requireComplete: allowShopToggleDuringControl || collapsedForScan,
+                controlCapture: allowShopToggleDuringControl)
+                ?? throw new RecognitionException("本次未取得有效棋盘，请回到休整期棋盘再识别");
+            if (!allowShopToggleDuringControl)
+            {
+                lock (_fieldGate)
+                {
+                    _alphaArkFinalLock = null;
+                    _shopAdviceKey = null;
+                }
+                _controlScanner?.InvalidateShop();
+                ResetAutoPlacementSignature();
+            }
+            onScanFrame?.Invoke(scanFrame, scanAt);
+            bool reexpanded = false;
+            if (collapsedForScan && !allowShopToggleDuringControl)
+            {
+                MatchState latestState;
+                int? freeRefreshCount;
+                lock (_fieldGate)
+                {
+                    latestState = GetMatchState();
+                    freeRefreshCount = _matchRest?.Economy.FreeRefreshCount ?? economy.FreeRefreshCount;
+                }
+                if (!IsFinishedSpending(latestState, freeRefreshCount))
+                {
+                    var expandedFrame = await TrySetShopOpenForAutoAsync(
+                        wantOpen: true, shopUiScale, knownCurrentlyOpen: false, CancellationToken.None,
+                        allowDuringControl: false, allowManualRequest: true);
+                    if (expandedFrame is not null)
+                    {
+                        reexpanded = true;
+                        Volatile.Write(ref _alphaArkShopCurrentlyOpen, true);
+                        lock (_fieldGate) _actionsAppliedAt = DateTimeOffset.UtcNow;
+                    }
+                }
+            }
+            Volatile.Write(ref _autoShopTransitionInFlight, 0);
+            if (!allowShopToggleDuringControl && Settings.ShopAdvice && AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                _ = reexpanded || scanShopVisible ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
+            return recognized;
         }
-        finally { _fieldScanGate.Release(); }
+        finally
+        {
+            Volatile.Write(ref _autoShopTransitionInFlight, 0);
+            _fieldScanGate.Release();
+        }
     }
 
-    private async Task ReadFieldCoreAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
+    private async Task<FieldState?> ReadFieldCoreAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
         bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, bool force, bool requested = false,
-        long? expectedShopVersion = null, long? expectedSurfaceGeneration = null)
+        long? expectedShopVersion = null, long? expectedSurfaceGeneration = null, bool requireComplete = false,
+        bool controlCapture = false)
     {
+        int generation;
+        lock (_fieldGate)
+        {
+            if (at < _actionsAppliedAt || at < _lastRealFieldObservedAt) return null;
+            generation = _fieldGeneration;
+        }
         var collectionClock = Settings.Collect ? System.Diagnostics.Stopwatch.StartNew() : null;
         var capturedEconomy = economy;
         ObserveFieldPhase(economy);
         if (economy is { IsRest: true, Round: null })
             economy = economy with { Round = _fieldRestRound };
-        int generation;
-        lock (_fieldGate) generation = _fieldGeneration;
         if (_fieldReaderGeneration != generation) { _fieldReader!.Reset(); _fieldReaderGeneration = generation; }
         _fieldReader!.Theme = Theme(Settings.GameTheme);
         var fieldMap = Field?.MapId;
         lock (_boardGate) _fieldReader.KnownMap = fieldMap ?? _boardMap;
         _fieldReader.HasPithStrategy = Match.StrategyId is { } strategyId ? strategyId == "band_pith" : null;
-        _fieldReader.BossRound = economy?.IsFinalRound == true || economy?.Round is { } round
+        bool routeBossRound = economy?.IsFinalRound == true || economy?.Round is { } round
             && _boardRouteStore?.IsBossRound(round, Match.Solo, Match.Mode?.Id) == true;
         var cursor = FieldCursorRegion();
-        var observation = await _fieldReader!.ReadAsync(frame, at, economy, mainScreen, shopVisible, shop, cursor, readShop: !force);
+        var observation = await _fieldReader!.ReadAsync(frame, at, economy, mainScreen, shopVisible, shop, cursor,
+            readShop: !force, routeBossRound: routeBossRound);
+        bool boardObserved = observation.MainScreen && observation.IsRest;
+        bool complete = boardObserved && !shopVisible
+            && observation.Geometry is { Camera: BoardCamera.Collapsed } measured
+            && (!measured.BossRound || measured.BoardMatched);
+        if ((requireComplete && !complete) || (force && !boardObserved))
+        {
+            string reason = $"棋盘观测不完整：主画面={observation.MainScreen}，休整={observation.IsRest}，商店展开={shopVisible}，镜头={observation.Geometry?.Camera}，首领回合={_fieldReader.BossRound}，地图={observation.MapId}";
+            if (force) throw new RecognitionException(reason);
+            ASPAssistant.Core.AppLogger.Warn("Field", reason);
+            return null;
+        }
         var match = Match;
         string? strategy = Catalog.GetProperty("strategies").EnumerateArray()
             .FirstOrDefault(s => s.GetProperty("id").GetString() == match.StrategyId) is var selected
@@ -323,6 +543,13 @@ public sealed partial class HostApi
         var custom = match.CustomPicks?.Values.SelectMany(v => v).ToArray() ?? [];
         // 169：问号和推荐框的锚点用这一帧读到的角标和投影，随定人结果一起推给覆盖层
         var geometry = _fieldReader.OverlayGeometry;
+        (int FrameW, int FrameH) frameDims = default;
+        if (geometry is not null)
+        {
+            using var dimStream = new MemoryStream(frame);
+            using var dimImg = System.Drawing.Image.FromStream(dimStream, useEmbeddedColorManagement: false, validateImageData: false);
+            frameDims = (dimImg.Width, dimImg.Height);
+        }
         var rest = !force && Settings.Collect && observation is { IsRest: true, MainScreen: true }
             ? await ReadCollectionRest(frame, capturedEconomy, shopVisible, shop, match) : null;
         var identityCts = new CancellationTokenSource();
@@ -333,6 +560,7 @@ public sealed partial class HostApi
             _fieldIdentityCts?.Cancel();
             _fieldIdentityCts = identityCts;
         }
+        FieldState? accepted = null;
         var identityWork = Task.Run(() =>
         {
             try
@@ -344,7 +572,7 @@ public sealed partial class HostApi
                 lock (_fieldGate)
                 {
                     if (identityToken.IsCancellationRequested
-                        || generation != _fieldGeneration || at < _actionsAppliedAt
+                        || generation != _fieldGeneration || at < _actionsAppliedAt || at < _lastRealFieldObservedAt
                         || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)
                         || (expectedSurfaceGeneration.HasValue && _fieldSurfaceGeneration != expectedSurfaceGeneration.Value)) return;
                     if (observation.MainScreen && observation.IsRest && (publish || requested)) _inferredState = null;
@@ -360,14 +588,28 @@ public sealed partial class HostApi
                         bool suppressMask = IsAlphaArkFinalLockActiveLocked(_fieldTracker.State?.Round, economy, promoBanner);
                         _alphaArkRoundMemory.Observe(_fieldTracker.State, suppressMaskRecording: suppressMask);
                     }
-                    if (observation.MainScreen && observation.IsRest && _fieldTracker.State is { } current && current.Round == observation.Round)
+                    if (boardObserved && _fieldTracker.State is { } current && current.Round == observation.Round)
                     {
+                        accepted = current;
                         _nextField?.TrySetResult(current);
                         _nextField = null;
                     }
                     if (Settings.Collect) CollectObservation(frame, observation, before, _fieldTracker.State,
                         _collectionComparisons?.ToArray() ?? [], force, collectionClock?.Elapsed.TotalMilliseconds ?? 0, rest);
                     _collectionComparisons = null; _comparingObservation = null;
+                    if (observation.MainScreen && observation.IsRest)
+                    {
+                        // 展开镜头只能发布可见区域，不可充当自动控制的全盘回执。
+                        if (complete && accepted is not null && at > _lastRealFieldObservedAt) _lastRealFieldObservedAt = at;
+                        if (!complete && (force || requested || Settings.FieldAuto)) _alphaArkFieldThrottle.InvalidateScan();
+                        if (accepted is not null && geometry is not null && frameDims.FrameW > 0
+                            && (complete || geometry.Camera == BoardCamera.Expanded))
+                        {
+                            var entry = new CachedFieldGeometry(geometry, frameDims.FrameW, frameDims.FrameH, observation.Round, DateTimeOffset.UtcNow);
+                            if (geometry.Camera == BoardCamera.Expanded) _latestExpandedGeometry = entry;
+                            else _latestCollapsedGeometry = entry;
+                        }
+                    }
                     if (publish) _fieldOverlayGeometry = geometry;
                 }
                 identityToken.ThrowIfCancellationRequested();
@@ -376,20 +618,22 @@ public sealed partial class HostApi
                 if (publish) FieldOverlayChanged?.Invoke(Field, geometry);
                 if (changed is not null && publish)
                 {
-                    RecomputeTracking();
-                    _publishingManualField = force;
+                    RecomputeTracking(triggerAdvice: !controlCapture);
+                    _publishingManualField = force && !controlCapture;
                     try { Changed?.Invoke("field", changed); }
                     finally { _publishingManualField = false; }
                 }
-                if (force) SchedulePlacementCore(force: true);
+                if (force && !controlCapture) SchedulePlacementCore(force: true);
             }
             catch (OperationCanceledException)
             {
+                accepted = null;
                 ASPAssistant.Core.AppLogger.Info("Field", "Field identity work canceled by newer frame or reset.");
             }
             catch (Exception ex)
             {
                 ASPAssistant.Core.AppLogger.Warn("Field", $"Field identity work failed: {ex.Message}");
+                throw;
             }
             finally
             {
@@ -402,6 +646,7 @@ public sealed partial class HostApi
         });
         _fieldIdentityWork = identityWork;
         await identityWork;
+        return accepted;
     }
 
     public FieldState SetFieldOperator(FieldCell cell, string? name)
@@ -437,6 +682,8 @@ public sealed partial class HostApi
     {
         InvalidateCollectionFrame();
         _fieldRestRound = null;
+        _pendingDeployCandidate = null;
+        Volatile.Write(ref _lastAutoCollapseScanTicks, 0);
         _alphaArkFieldThrottle.Reset();
         Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
         Volatile.Write(ref _lastObservedShopStateSig, null);
@@ -454,6 +701,7 @@ public sealed partial class HostApi
             _nextField = null;
             _inferredState = null;
             _actionsAppliedAt = default;
+            _lastControlActionCompletedAt = default;
             _matchRest = null;
             _coveredHud = null;
             _matchHp = null;
@@ -466,6 +714,11 @@ public sealed partial class HostApi
             (clearAdapt, var phaseCleared) = SetPhaseLocked("unknown");
             clearedAdvice = phaseCleared ?? clearedAdvice;
             hadState = _fieldTracker.State is not null;
+            _fieldOverlayGeometry = null;
+            _latestExpandedGeometry = null;
+            _latestCollapsedGeometry = null;
+            _lastRealFieldObservedAt = default;
+            ResetAutoPlacementStateLocked();
             _fieldTracker.Reset();
         }
         NotifyShopAdviceCleared(clearedAdvice);

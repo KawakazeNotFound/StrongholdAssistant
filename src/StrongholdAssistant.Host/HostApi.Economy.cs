@@ -23,6 +23,7 @@ public sealed partial class HostApi
     private int? _pendingEconomyRound;
     private int? _pendingStartMoney;
     private int? _highestStartMoney;
+    private int? _lastKnownShopLevel;
     private bool _canReadStart;
     private bool _openingObserved;
 
@@ -174,6 +175,8 @@ public sealed partial class HostApi
             }
             string now = DateTimeOffset.UtcNow.ToString("O");
             UpdateHistoryRound(round, _startMoney, now);
+            if (reading.Level is int readLevel and >= 1 and <= 6)
+                _lastKnownShopLevel = _lastKnownShopLevel is int prevLevel ? Math.Max(prevLevel, readLevel) : readLevel;
             // TODO(design): 协议 round/money 必填；任一未读到时保留最近一次完整读数，待确认是否改为可空。
             if (reading.Money is { } money)
             {
@@ -181,7 +184,7 @@ public sealed partial class HostApi
                 // Only retain prior same-round level/cost when the shop panel is collapsed (level unreadable);
                 // once a level is read, a missing cost must stay null instead of keeping a stale or pre-upgrade cost.
                 bool retainCollapsedEconomy = !roundChanged && reading.Level is null;
-                int? level = reading.Level ?? (roundChanged ? null : Match.Economy?.Level);
+                int? level = reading.Level ?? _lastKnownShopLevel ?? (roundChanged ? null : Match.Economy?.Level);
                 int? upgradeCost = level >= 6
                     ? null
                     : reading.UpgradeCost ?? (retainCollapsedEconomy ? Match.Economy?.UpgradeCost : null);
@@ -250,6 +253,7 @@ public sealed partial class HostApi
         _pendingEconomyRound = null;
         _pendingStartMoney = null;
         _highestStartMoney = null;
+        _lastKnownShopLevel = null;
         _startMoney = null;
         _canReadStart = false;
         _openingObserved = false;

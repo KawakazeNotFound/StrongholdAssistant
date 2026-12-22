@@ -1164,6 +1164,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 
         var state = new MatchState
         {
+            Hp = MatchFact<int?>.Of(30),
             ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
             Round = MatchFact<int?>.Of(3),
             Level = MatchFact<int?>.Of(2),
@@ -1187,8 +1188,6 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         var itemIds = meta.ItemsById.Keys.Take(3).ToArray();
 
         using var policy = new AlphaArkShopPolicy();
-        var covs = LoadCovenantIdToName();
-
         void CheckAdvice(AdaptAdvice adv, int expectedRanked)
         {
             Assert.Equal("ok", adv.Status);
@@ -1201,24 +1200,24 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         }
 
         // 3-card solo bounty
-        var bounty3 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
-            new("bounty", bountyIds.Take(3).Select(id => new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).ToArray()), 3, covs);
+        var bounty3 = policy.PredictCards("alphaark_alldiy", modelsDir, state,
+            new("bounty", bountyIds.Take(3).Select(id => new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).ToArray()), 3);
         CheckAdvice(bounty3, 3);
 
         // 5-card multi bounty (all readable; null-slot rejection per alphaark_policy.py:396-402 is covered offline)
         var bounty5Cards = bountyIds.Take(5).Select(id => (AdaptChoice?)new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).ToArray();
-        var bounty5 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
-            new("bounty", bounty5Cards), 3, covs);
+        var bounty5 = policy.PredictCards("alphaark_alldiy", modelsDir, state,
+            new("bounty", bounty5Cards, IsCoop: true, Availability: [true, true, true, true, true]), 3);
         CheckAdvice(bounty5, 5);
 
         // 3-card tactic
-        var tactic3 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
-            new("tactic", tacticIds.Select(id => new AdaptChoice(id, id, "", meta.TacticsById[id].Tier)).ToArray()), 9, covs);
+        var tactic3 = policy.PredictCards("alphaark_alldiy", modelsDir, state,
+            new("tactic", tacticIds.Select(id => new AdaptChoice(id, id, "", meta.TacticsById[id].Tier)).ToArray()), 9);
         CheckAdvice(tactic3, 3);
 
         // 3-card supply/item
-        var supply3 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
-            new("supply", itemIds.Select(id => new AdaptChoice(id, id, "", meta.ItemsById[id])).ToArray()), 11, covs);
+        var supply3 = policy.PredictCards("alphaark_alldiy", modelsDir, state,
+            new("supply", itemIds.Select(id => new AdaptChoice(id, id, "", meta.ItemsById[id])).ToArray()), 11);
         CheckAdvice(supply3, 3);
 
         output.WriteLine($"Live PredictCards OK: bounty3 top={bounty3.Cards.First(c => c.Rank == 1).Id} ({bounty3.Cards.First(c => c.Rank == 1).Share:P1}), tactic top={tactic3.Cards.First(c => c.Rank == 1).Id}, supply top={supply3.Cards.First(c => c.Rank == 1).Id}");
@@ -1924,8 +1923,13 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         finally { api.CloseShopAdvice(); dir.Delete(true); }
     }
 
-    [Fact]
-    public void BuildRankRequest_PreservesZeroPriceForFreeOperatorCard()
+    [Theory]
+    [InlineData("alphaark_bloodwolf", "band_kjerag", true, true)]
+    [InlineData("alphaark_bloodwolf", "band_kjerag", false, true)]
+    [InlineData("alphaark_bloodwolf", "band_bonus", false, false)]
+    [InlineData("alphaark_alldiy", "band_kjerag", true, false)]
+    [InlineData("alphaark", "band_kjerag", false, false)]
+    public void BuildRankRequest_OnlyOverridesBloodwolfKjeragOperatorPrices(string variant, string band, bool promo, bool sendPrice)
     {
         var state = new MatchState
         {
@@ -1947,13 +1951,34 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         };
 
         var built = AlphaArkShopPolicy.BuildRankRequest(
-            state, new(30, null, null, IsPromoOffer: false), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+            state with { StrategyId = MatchFact<string?>.Of(band) }, new(30, null, null, IsPromoOffer: promo),
+            SampleCatalog(), LoadCovenantIdToName(), SampleMetadata(), variant);
         Assert.NotNull(built.Request);
         var freeCard = built.Request!["shop"]!.AsArray()
             .OfType<JsonObject>()
             .Single(c => c["name"]?.GetValue<string>() == "卡达");
-        Assert.NotNull(freeCard["price"]);
-        Assert.Equal(0, freeCard["price"]!.GetValue<int>());
+        Assert.Equal(sendPrice, freeCard.ContainsKey("price"));
+        if (sendPrice)
+            Assert.Equal(0, freeCard["price"]!.GetValue<int>());
+        int index = freeCard["idx"]!.GetValue<int>();
+        Assert.Equal(2, built.AlphaIdxToPhysicalSlot[index]);
+        Assert.Equal(0, built.ObservedPrices[index]);
+        var equipment = built.Request["shop"]!.AsArray().OfType<JsonObject>()
+            .Single(card => card["kind"]!.GetValue<string>() == "equipment");
+        Assert.False(equipment.ContainsKey("price"));
+        if (promo)
+        {
+            var offer = JsonSerializer.SerializeToElement(new { kind = "offer", idx = index });
+            Assert.Equal(0, AlphaArkShopPolicy.ResolveAuthoritativeCardPrice(offer, built));
+            return;
+        }
+        var matching = JsonSerializer.SerializeToElement(new { kind = "buy", idx = index, price = 0 });
+        var mismatch = JsonSerializer.SerializeToElement(new { kind = "buy", idx = index, price = 1 });
+        var missing = JsonSerializer.SerializeToElement(new { kind = "buy", idx = index });
+        Assert.Equal(0, AlphaArkShopPolicy.ResolveAuthoritativeCardPrice(matching, built));
+        Assert.Null(AlphaArkShopPolicy.ResolveAuthoritativeCardPrice(mismatch, built));
+        Assert.Null(AlphaArkShopPolicy.ResolveAuthoritativeCardPrice(missing, built));
+        Assert.Null(AlphaArkShopPolicy.BuildStopPlanSteps(mismatch, "buy", built));
     }
 
     [Fact]
@@ -2390,7 +2415,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         {
             string op = req["op"]!.GetValue<string>();
             if (op == "rank")
-                return ParseJson("""{"ranked":[{"kind":"buy","idx":1,"logit":1.5}]}""");
+                return ParseJson("""{"ranked":[{"kind":"buy","idx":1,"price":2,"logit":1.5}]}""");
             Assert.Equal("layout", op);
             layoutCalls++;
             capturedFieldUid = req["field_uid"]?.GetValue<int>();
@@ -2524,8 +2549,8 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
     public void EnrichBuyIntentAndPlan_CoversFieldSwapMergeHoldSellEquipAndMissingPrice()
     {
         // Note: level 2 shop width=5, active cols 1..5 -> alphaIdx 0 = col 2 (卡达), alphaIdx 4 = col 1 (维式重锤).
-        var buyOpTop = ParseJson("""{"kind":"buy","idx":0,"logit":2.0}""");
-        var buyEquipTop = ParseJson("""{"kind":"buy","idx":4,"logit":2.0}""");
+        var buyOpTop = ParseJson("""{"kind":"buy","idx":0,"price":2,"logit":2.0}""");
+        var buyEquipTop = ParseJson("""{"kind":"buy","idx":4,"price":2,"logit":2.0}""");
 
         // (a) Operator buy -> field(400) without mutating built.Request.
         var builtField = AlphaArkShopPolicy.BuildRankRequest(
@@ -2619,7 +2644,9 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         var builtUnpriced = AlphaArkShopPolicy.BuildRankRequest(
             unpricedState, new(30, null, null, DeployCap: 3), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
         bool engineCalled = false;
-        var (intentG, detailG, stepsG) = AlphaArkShopPolicy.EnrichBuyIntentAndPlan(buyOpTop, "buy", builtUnpriced, _ =>
+        var noModelPrice = ParseJson("""{"kind":"buy","idx":0,"logit":2.0}""");
+        Assert.Equal(2, AlphaArkShopPolicy.ResolveAuthoritativeCardPrice(buyOpTop, builtUnpriced));
+        var (intentG, detailG, stepsG) = AlphaArkShopPolicy.EnrichBuyIntentAndPlan(noModelPrice, "buy", builtUnpriced, _ =>
         {
             engineCalled = true;
             return ParseJson("""{"ranked":[]}""");
@@ -3116,6 +3143,8 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
                 var obs = new FieldObservation(DateTimeOffset.UtcNow, true, mapId, round, cells, MainScreen: true);
                 lock (fieldGate)
                 {
+                    // Each seed describes a complete frame, not an occluded subset of the previous one.
+                    tracker.Reset();
                     tracker.Observe(obs, recognize: true, force: true);
                     foreach (var u in units)
                         tracker.SetOperator(u.Cell, u.Operator, DateTimeOffset.UtcNow);
@@ -3133,14 +3162,28 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             var finalAdvice = new ShopAdvice(1, engine, "ready", [],
                 new("end", Label: "结束回合"), new(0.9, 2.0, 2), Moves: moves, PlacementPhase: "final");
 
-            void SeedFinalLock(int totalUnits = 2, string? rosterSignature = null)
+            void SeedOriginalBoard() => SeedField(5, "m01",
+                FieldUnitAt("board", 0, 0, "杰克"), FieldUnitAt("board", 1, 0, "卡达"));
+
+            void SeedFinalLock(int totalUnits, bool open = false)
             {
                 lock (fieldGate) revisionField.SetValue(api, 1L);
-                string sig = rosterSignature ?? HostApi.BuildRosterSignature(api.GetMatchState());
-                publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, false, totalUnits, false, sig), false]);
+                var board = Assert.IsType<FieldState>(api.Field);
+                Assert.Equal(totalUnits, board.Units.Length);
+                var targets = board.Units.Select(unit =>
+                    moves.SingleOrDefault(move => move.Operator == unit.Operator) is { } target
+                        ? target with { From = unit.Cell }
+                        : new PlacementMove(unit.Operator!, unit.Cell, unit.Cell, unit.Dir)).ToArray();
+                var capture = MakeCapture(5, "m01", true, false, totalUnits, open, HostApi.BuildRosterSignature(api.GetMatchState()));
+                publishMethod.Invoke(api, [1L, finalAdvice with { Moves = targets }, true, null, 5, false, !open, capture, false]);
+                Assert.NotNull(lockField.GetValue(api));
             }
 
-            // 1. Acquire lock on end + final + money=0 + !promo + valid map + totalUnits>0.
+            // Missing board evidence must not acquire a lock even if the model returned targets.
+            lock (fieldGate) revisionField.SetValue(api, 1L);
+            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, false, 2, false, ""), false]);
+            Assert.Null(lockField.GetValue(api));
+            SeedOriginalBoard();
             SeedFinalLock(totalUnits: 2);
             var acquired = (HostApi.AlphaArkFinalLock?)lockField.GetValue(api);
             Assert.NotNull(acquired);
@@ -3156,8 +3199,8 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Assert.Null(lockField.GetValue(api));
 
             // 2. Re-acquire lock matching live roster signature and verify collapsed update rebases bench-parked unit WITHOUT unlocking.
-            SeedField(5, "m01", FieldUnitAt("bench", 1, 0, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             SeedFinalLock(totalUnits: 2);
+            SeedField(5, "m01", FieldUnitAt("bench", 1, 0, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             api.ObserveEconomy(new EconomyReading(5, 0, 2, 6, true));
             api.ObserveEconomy(new EconomyReading(5, 0, 2, 6, true));
             Assert.Equal(0, api.Match.Economy?.Money);
@@ -3201,6 +3244,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Assert.Null(lockField.GetValue(api));
 
             // 4. Unlock when TotalUnits/roster changes (e.g. 2 -> 3 newly un-occluded unit after shop collapse).
+            SeedOriginalBoard();
             SeedFinalLock(totalUnits: 2);
             lock (fieldGate)
             {
@@ -3219,8 +3263,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Assert.Null(lockField.GetValue(api));
 
             // 5b. Lock captured while shop was open unlocks once when shop collapses so full unobstructed board recomputes.
-            lock (fieldGate) revisionField.SetValue(api, 1L);
-            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, false, MakeCapture(5, "m01", true, false, 3, true, HostApi.BuildRosterSignature(api.GetMatchState())), false]);
+            SeedFinalLock(totalUnits: 3, open: true);
             Assert.NotNull(lockField.GetValue(api));
             lock (fieldGate)
             {
@@ -3245,8 +3288,9 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Assert.Null(lockField.GetValue(api));
 
             // 6. Unlock on round change.
-            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, new EconomyReading(6, 0, 2, 6, true) { FreeRefreshCount = 0 }, main: true, visible: false, []);
+            SeedOriginalBoard();
             SeedFinalLock(totalUnits: 2);
+            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, new EconomyReading(6, 0, 2, 6, true) { FreeRefreshCount = 0 }, main: true, visible: false, []);
             SeedField(6, "m01", FieldUnitAt("board", 4, 2, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             await api.UpdateCollapsedAlphaArkPlacementAsync();
             Assert.Null(lockField.GetValue(api));
@@ -3551,10 +3595,9 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Units = MatchFact<MatchUnit[]?>.Of([BoardMatchUnit(0, 0, "杰克", false)])
         };
         var pageWithNull = new AdaptReading("bounty", [new AdaptChoice("enemyeffect_1", "enemyeffect_1", "", 2), null]);
-        var (req, readableCount, _, fatalReason) = AlphaArkShopPolicy.BuildCardRequest(
-            state, new(30, null, null, DeployCap: 4), pageWithNull, 3, SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        var (req, slots, _, fatalReason) = AlphaArkShopPolicy.BuildCardRequest(state, pageWithNull, SampleMetadata());
         Assert.Null(req);
-        Assert.Equal(0, readableCount);
+        Assert.Empty(slots);
         Assert.Equal("noReadableCards", fatalReason);
     }
 

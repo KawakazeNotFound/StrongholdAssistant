@@ -82,7 +82,7 @@ public partial class MainWindow
         // 识别事件只会在 InitializeGameAsync 完成后出现，那时 _scanner 已就绪
         _api.Changed += (name, value) =>
         {
-            if (name is "controlJob" or "shopAdvice")
+            if (name is "controlJob" or "shopAdvice" or "settings")
             {
                 // 执行线程发布不可变快照；停止键和 UI 查询都不能等待 UI 线程回调。
                 Dispatcher.BeginInvoke(() =>

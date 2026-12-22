@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Reflection;
 using ASPAssistant.Core.Models;
+using ASPAssistant.Core.Placement;
 using ASPAssistant.Core.Services;
 
 namespace StrongholdAssistant.Host;
@@ -80,7 +81,52 @@ public sealed partial class HostApi
             || !string.Equals(previous.AlphaArkModelsDir, settings.AlphaArkModelsDir, StringComparison.Ordinal);
         if (!settings.ShopAdvice) LeaveAdviceShop();
         else if (previous.ShopAdvice && engineOrDirChanged) { ClearShopAdvice(); _ = UpdateShopAdviceAsync(); }
+        if (engineOrDirChanged) ScheduleStrategyAdvice();
         if (!settings.Control.Enabled) StopControl("disabled");
+        if (previous.Control.AutoPlacement && !settings.Control.AutoPlacement)
+        {
+            CancelPendingAutoPlacement();
+            if (_control?.Current is { Source: "auto", State: "running" or "waitingConfirm" })
+                StopControl("user");
+        }
+        else if (!previous.Control.AutoPlacement && settings.Control.AutoPlacement)
+        {
+            ResetAutoPlacementSignature();
+            ShopAdvice? currentAdvice;
+            AdaptAdvice? currentAdapt;
+            ASPAssistant.Core.Services.MatchStrategyReader.Option[]? visibleStrategies;
+            string currentPhaseName;
+            lock (_fieldGate)
+            {
+                currentAdvice = _lastShopAdvice;
+                visibleStrategies = _visibleStrategies;
+                currentPhaseName = _phase;
+            }
+            lock (_historyGate) currentAdapt = Match.AdaptAdvice;
+            if (currentPhaseName == "strategy" && visibleStrategies is { Length: > 0 })
+            {
+                ScheduleAutoStrategy(visibleStrategies);
+            }
+            else if (currentAdapt is { Status: "ok" } && currentPhaseName == "adapt")
+            {
+                ScheduleAutoAdapt(currentAdapt);
+            }
+            else if (currentAdvice is { Status: "ready" })
+            {
+                ScheduleAutoActionFromAdvice(currentAdvice);
+            }
+            else
+            {
+                PlacementResult? currentPlan;
+                string? currentPhase;
+                lock (_placementGate)
+                {
+                    currentPlan = _placement;
+                    currentPhase = _placement?.Goal == "alphaark" ? _alphaArkPlacementPhase : null;
+                }
+                ScheduleAutoPlacement(currentPlan, currentPhase);
+            }
+        }
         ConfigureLocalApi();
         ConfigureCollectionEnabled();
         if (!settings.FieldAuto)

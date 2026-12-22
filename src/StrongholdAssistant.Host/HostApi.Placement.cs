@@ -36,6 +36,7 @@ public sealed partial class HostApi
     {
         Changed?.Invoke("placement", result!);
         PlacementOverlayChanged?.Invoke(ToOverlayPlacement(result, phase));
+        ScheduleAutoPlacement(result, phase);
     }
 
     private async Task InitializePlacementAsync(string directory)
@@ -185,6 +186,7 @@ public sealed partial class HostApi
             lock (_placementGate)
             {
                 if (_placement is { Goal: "alphaark" } cur
+                    && cur.BasedOn == result.BasedOn
                     && cur.Moves.SequenceEqual(moves)
                     && cur.Assumptions.SequenceEqual([note])
                     && string.Equals(_alphaArkPlacementPhase, placementPhase, StringComparison.Ordinal))

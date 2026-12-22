@@ -60,7 +60,21 @@ public sealed partial class HostApi
                 _jobs[job.Id] = entry = new(job);
             }
             _latestJob = job.Id;
-            if (entry.Latest.State != "done" && job.State == "done" && job.Mode != "dryRun") CompleteFieldActions(job);
+            if (entry.Latest.EndedAt is null && job.EndedAt is not null && job.Mode != "dryRun")
+            {
+                if (job.State == "done") CompleteFieldActions(job);
+                else if (job.Reason == "verify" || job.Steps.Any(step => step.State == "done"))
+                {
+                    lock (_fieldGate)
+                    {
+                        _actionsAppliedAt = job.EndedAt.Value;
+                        _lastAutoActionCommittedInMemory = false;
+                        if (job.Steps.Any(step => step.Action is MoveAction or BuyAction or SellAction or EquipAction or FaceAction))
+                            _alphaArkFieldThrottle.InvalidateScan();
+                    }
+                    _controlScanner?.InvalidateShop();
+                }
+            }
             entry.Latest = job;
             if (job.EndedAt != null) entry.Finished.TrySetResult();
         }

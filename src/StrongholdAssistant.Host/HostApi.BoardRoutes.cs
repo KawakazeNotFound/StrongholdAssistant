@@ -60,8 +60,10 @@ public sealed partial class HostApi
         RecognizeBoard = (frame, map, camera) =>
         {
             _latestBoardFrame = frame;
-            var result = recognizer.RecognizeDetailed(frame, map, camera,
-                _boardRound is { } round && _boardRouteStore.IsBossRound(round, Match.Solo, Match.Mode?.Id), _boardPlayerSide);
+            bool isBossRound = _boardRound is { } round && _boardRouteStore.IsBossRound(round, Match.Solo, Match.Mode?.Id);
+            var result = isBossRound && map is null
+                ? recognizer.RecognizeBossWithoutMap(frame, camera, _boardPlayerSide)
+                : recognizer.RecognizeDetailed(frame, map, camera, isBossRound, _boardPlayerSide);
             LogBoardRecognition(result);
             return result.Match;
         };

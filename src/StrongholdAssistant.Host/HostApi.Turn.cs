@@ -11,6 +11,7 @@ public sealed partial class HostApi
     private (int? Round, string Phase)? _decision;
     private long _decisionSerial;
     private object? _options;
+    private MatchStrategyReader.Option[]? _visibleStrategies;
     private CollectedResult? _settlement;
 
     private object GetSchedule()
@@ -37,6 +38,7 @@ public sealed partial class HostApi
     private int? _battleRound;
     private long _shopStateVersion;
     private string? _lastObservedShopStateSig;
+    private DateTimeOffset _lastRealShopObservedAt;
     private TaskCompletionSource _turnChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private (bool ClearAdapt, ShopAdvice? ClearedAdvice) SetPhaseLocked(
@@ -76,6 +78,7 @@ public sealed partial class HostApi
             ReachedRound = result.ReachedRound ?? priorResult?.ReachedRound
         };
         _phase = phase;
+        if (phase != "strategy") _visibleStrategies = null;
         ShopAdvice? clearedAdvice = phase != "rest" ? LeaveAdviceShopLocked(!shopTransition, clearAdvice) : null;
         _options = options;
         return (clearAdapt, clearedAdvice);
@@ -163,7 +166,8 @@ public sealed partial class HostApi
             bool alphaArk = AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine);
             // 用户正在点击/拖拽干员或查看干员详情（休整期）：
             // 冻结当前 _matchRest、_alphaArkShopStable、_priorAdviceRest、_countedShop、建议和推荐摆法，不清空也不推进 _shopStateVersion。
-            if (alphaArk && AdviceMode && economy is { IsRest: true } && (detailVisible || (!main && !promoBanner))
+            if (alphaArk && AdviceMode && economy is { IsRest: true }
+                && (detailVisible || (!main && !promoBanner) || Volatile.Read(ref _autoShopTransitionInFlight) != 0)
                 && (_matchRest?.Economy.Round is null || economy.Round is null || economy.Round == _matchRest.Economy.Round))
             {
                 return;
@@ -179,6 +183,8 @@ public sealed partial class HostApi
                 clearedAdvice = ResetShopHistoryLocked() ?? clearedAdvice;
             _coveredHud = null;
             _matchRest = rest;
+            if (visible && rest is not null && at > _lastRealShopObservedAt)
+                _lastRealShopObservedAt = at;
             if (rest?.Economy.Round is not int round)
             {
                 clearedAdvice = LeaveAdviceShopLocked() ?? clearedAdvice;
@@ -308,7 +314,13 @@ public sealed partial class HostApi
         }
         var strategies = await _strategyReader.ReadOptionsAsync(frame, width, height);
         if (generation != _matchReadingGeneration) return;
-        if (strategies != null) SetPhase("strategy", options: new { strategies });
+        if (strategies != null)
+        {
+            lock (_fieldGate) _visibleStrategies = strategies;
+            SetPhase("strategy", options: new { strategies });
+            ScheduleStrategyAdvice();
+            ScheduleAutoStrategy(strategies);
+        }
         else SetPhase("unknown");
     }
 }
