@@ -28,7 +28,7 @@ internal sealed partial class AlphaArkShopPolicy
     private static string FormatFieldLabel(string baseLabel, PlacementMove target)
     {
         string dirLabel = target.Facing is { } f ? DirectionLabels.GetValueOrDefault(f, f) : "右";
-        return $"{baseLabel}（朝{dirLabel} · {(char)('A' + target.To.Row)}{target.To.Col + DisplayColOffset}）";
+        return $"{baseLabel}（朝{dirLabel} · {target.To.Col + 1}列{target.To.Row + 1}行）";
     }
 
     private static JsonElement[] SortRanked(JsonElement rankResult)

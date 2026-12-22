@@ -29,7 +29,6 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
     private const int MaxPredictBudgetMs = 2500;
     private const int MaxMidshopFieldLayouts = 2;
     private const int RoundSeedMultiplier = 1009;
-    private const int DisplayColOffset = 3;
 
     private static bool IsBudgetExceeded(Stopwatch? budget) =>
         budget is not null && budget.ElapsedMilliseconds >= MaxPredictBudgetMs;

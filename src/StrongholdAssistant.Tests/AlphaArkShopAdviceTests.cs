@@ -1031,7 +1031,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             int overlayEvents = 0;
             api.PlacementOverlayChanged += p => { overlayPlan = p; overlayEvents++; };
 
-            api.PublishAlphaArkPlacement(moves!, "上场 烈夏 → C4（朝右）");
+            api.PublishAlphaArkPlacement(moves!, "上场 烈夏（朝右 · 2列3行）");
             Assert.NotNull(api.Placement);
             Assert.Equal("alphaark", api.Placement!.Goal);
             Assert.Equal(move, Assert.Single(api.Placement.Moves));
@@ -1494,7 +1494,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Equal("buy", folded.StopKind);
         Assert.Equal(1, rankCalls);
         Assert.Equal(1, layoutCalls);
-        Assert.Equal("上场 烈夏（朝右 · C4）", folded.Label);
+        Assert.Equal("上场 烈夏（朝右 · 2列3行）", folded.Label);
         var move = Assert.Single(folded.Moves!);
         Assert.Equal(new PlacementMove("烈夏", new("bench", 3, 0), new("board", 1, 2), "right"), move);
     }
@@ -1869,13 +1869,13 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             api.PlacementOverlayChanged += _ => overlayEvents++;
 
             PlacementMove[] moves1 = [new("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")];
-            api.PublishAlphaArkPlacement(moves1, "上场 烈夏 → C4（朝右）");
+            api.PublishAlphaArkPlacement(moves1, "上场 烈夏（朝右 · 2列3行）");
             Assert.Equal(1, placementEvents);
             Assert.Equal(1, overlayEvents);
 
             // Identical moves and label -> MUST NOT re-emit!
             PlacementMove[] movesSame = [new("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")];
-            api.PublishAlphaArkPlacement(movesSame, "上场 烈夏 → C4（朝右）");
+            api.PublishAlphaArkPlacement(movesSame, "上场 烈夏（朝右 · 2列3行）");
             Assert.Equal(1, placementEvents);
             Assert.Equal(1, overlayEvents);
 
@@ -3696,5 +3696,46 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             uidToOp,
             new Dictionary<int, string>());
         Assert.Equal("卖出 陨星", plainNoCellNoReq);
+    }
+
+    [Theory]
+    [InlineData(0, 0, "right", "右", "1列1行")]
+    [InlineData(1, 1, "up", "上", "2列2行")]
+    [InlineData(4, 2, "left", "左", "5列3行")]
+    [InlineData(6, 3, "down", "下", "7列4行")]
+    public void FormatFieldLabel_MatchesFormatOperatorRefCoordinateSystem(
+        int col, int row, string dir, string expectedDirLabel, string expectedCoord)
+    {
+        var catalog = new AlphaArkCatalog(
+            Operators: new(StringComparer.Ordinal) { "杰克", "陨星" },
+            Items: new(StringComparer.Ordinal) { "维式重锤" });
+
+        var fieldState = SimpleOpenShopState([BenchMatchUnit(3, "杰克", elite: false)]);
+        var fieldBuilt = AlphaArkShopPolicy.BuildRankRequest(
+            fieldState, new(30, null, null, DeployCap: 3, FreeRefreshCount: 0), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(fieldBuilt.Request);
+
+        JsonElement FakeEngine(JsonObject req) => req["op"]!.GetValue<string>() == "rank"
+            ? ParseJson("""{"ranked":[{"kind":"buy","idx":0,"logit":3.0},{"kind":"field","uid":102,"logit":1.0}]}""")
+            : ParseJson($$"""{"plan":[{"uid":102,"cell":[{{col}},{{row}}],"dir":"{{dir}}"}]}""");
+
+        var folded = AlphaArkShopPolicy.FoldPlacementPlan(
+            ParseJson("""{"kind":"field","uid":102,"logit":2.2}"""), fieldBuilt, FakeEngine);
+        Assert.Equal($"上场 杰克（朝{expectedDirLabel} · {expectedCoord}）", folded.Label);
+
+        int otherCol = col == 0 ? 1 : 0;
+        var refState = SimpleOpenShopState(
+        [
+            BoardMatchUnit(col, row, "陨星", elite: false),
+            BoardMatchUnit(otherCol, 0, "陨星", elite: false)
+        ]);
+        var refBuilt = AlphaArkShopPolicy.BuildRankRequest(
+            refState, new(30, null, null, DeployCap: 3), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(refBuilt.Request);
+
+        int targetUid = 200 + row * 7 + col;
+        var (sellRef, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson($$"""{"kind":"sell","uid":{{targetUid}}}"""), refBuilt, null, null!, enrichLayout: false);
+        Assert.Equal($"卖出 陨星（{expectedCoord}）", sellRef.Label);
     }
 }

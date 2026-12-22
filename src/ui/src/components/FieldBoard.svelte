@@ -55,9 +55,10 @@
     return b.walkable[row]?.[d + 1] ?? false
   }
 
-  // ── 尺寸：按宽度算格子大小，整备区 10 格占自己这边 9 列的宽度
+  // ── 尺寸：左侧预留坐标轴列，按剩余宽度算格子大小，整备区 10 格占自己这边 9 列的宽度
+  const AXIS_W = 16
   let w = $state(0)
-  const cell = $derived(Math.max(16, Math.min(46, Math.floor((w || 320) / nCols))))
+  const cell = $derived(Math.max(16, Math.min(46, Math.floor(((w || 320) - AXIS_W) / nCols))))
   const benchX0 = $derived(both && flip ? 8 : 0)
   const benchW = $derived((cell * 9) / 10)
 
@@ -260,6 +261,9 @@
     if (!tag) return null
     return { cell: targetCell, kind: action.kind as 'bench' | 'sell' | 'field' | 'equip', tag }
   })
+  const adviceBoardCol = $derived(adviceTarget?.cell.zone === 'board' ? adviceTarget.cell.col : null)
+  const adviceBoardRow = $derived(adviceTarget?.cell.zone === 'board' ? adviceTarget.cell.row : null)
+  const adviceBenchSlot = $derived(adviceTarget?.cell.zone === 'bench' ? adviceTarget.cell.col : null)
   const isPlanSrc = (u: FieldUnit) =>
     showGhosts && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
   const cellEntries = (c: FieldCell) => {
@@ -545,6 +549,10 @@
 <section>
   <SectionHeader title="场上" en="FIELD" ontoggle={() => app.toggleFold('match.field')} folded={!open} tag={field.pending.length ? `${field.pending.length} 格待确认` : undefined} tagTone="warn">
     {#snippet right()}
+      <span class="seg pmode" title="在人工摆位与模型自动高速放置之间一键切换">
+        <button type="button" class:on={!control.autoPlacement} onclick={() => control.setAutoPlacement(false)}>人工</button>
+        <button type="button" class:on={control.autoPlacement} onclick={() => control.setAutoPlacement(true)}>自动</button>
+      </span>
       <button
         class="scan"
         class:manual={!auto}
@@ -599,74 +607,116 @@
         {/if}
 
         <!-- 棋盘 + 整备区 -->
-        <div class="stage" bind:clientWidth={w} style:--cell="{cell}px" style:--n={nCols} class:drag={drag?.moved}>
-          {#if both}
-            <div class="sides" style:grid-template-columns="repeat(17, var(--cell))">
-              <span style:grid-area="1 / {flip ? 9 : 1} / 2 / span 9">我的</span>
-              <span style:grid-area="1 / {flip ? 1 : 10} / 2 / span 8">队友</span>
-            </div>
-          {/if}
-          <div class="board" class:final-mode={finalViewActive} style:grid-template-columns="repeat({nCols}, var(--cell))">
-            {#each ROWS as row (row)}
+        <div class="stage" bind:clientWidth={w} style:--cell="{cell}px" style:--axis="{AXIS_W}px" style:--n={nCols} class:drag={drag?.moved}>
+          <div class="stage-inner">
+            {#if both}
+              <div class="sides" style:padding-left="var(--axis)" style:grid-template-columns="repeat(17, var(--cell))">
+                <span style:grid-area="1 / {flip ? 9 : 1} / 2 / span 9">我的</span>
+                <span style:grid-area="1 / {flip ? 1 : 10} / 2 / span 8">队友</span>
+              </div>
+            {/if}
+            <div class="col-axis" style:grid-template-columns="var(--axis) repeat({nCols}, var(--cell))">
+              <span class="axis-corner" aria-hidden="true" title="行 \ 列"></span>
               {#each { length: nCols } as _, d (d)}
                 {@const col = colOf(d)}
-                {@const mine = col !== null && col >= 0 && col <= 6}
-                {@const c = { zone: 'board' as const, col: col ?? -9, row }}
-                {@const t = col === null ? null : terrainOf(b, col, row)}
-                {@const ok = mine && placeable(b, c)}
-                <div
-                  class="tile"
-                  class:walk={t ? 'GTDS'.includes(t) : walk(d, row)}
-                  class:high={t === 'H'}
-                  class:special={t === 'T'}
-                  class:edge={!ok}
-                  class:other={col === null}
-                  class:ok
-                  class:over={ok && drag?.over && sameCell(drag.over, c)}
-                  data-cell={ok ? `board:${col}:${row}` : undefined}
-                  title={t === 'H' ? '高台：只能放远程' : t === 'T' ? '特殊地面：能放人，地图有特殊效果' : undefined}
-                >
-                  {#if mine}{@render slotBody(c)}{/if}
+                {@const mc = col !== null && col >= 0 && col <= 6 ? col : null}
+                {@const hit = mc !== null && adviceBoardCol === mc}
+                <span
+                  class="col-label"
+                  class:hit
+                  data-advice-kind={hit ? adviceTarget?.kind : undefined}
+                  title={mc !== null ? `第 ${mc + 1} 列` : undefined}
+                >{#if mc !== null}{cell >= 28 ? `${mc + 1}列` : mc + 1}{/if}</span>
+              {/each}
+            </div>
+            <div class="board-row">
+              <div class="row-axis">
+                {#each ROWS as row (row)}
+                  {@const deployable = row >= 0 && row <= 3}
+                  {@const hit = deployable && adviceBoardRow === row}
+                  <span
+                    class="row-label"
+                    class:hit
+                    data-advice-kind={hit ? adviceTarget?.kind : undefined}
+                    title={deployable ? `第 ${row + 1} 行` : undefined}
+                  >{#if deployable}{row + 1}{/if}</span>
+                {/each}
+              </div>
+              <div class="board" class:final-mode={finalViewActive} style:grid-template-columns="repeat({nCols}, var(--cell))">
+                {#each ROWS as row (row)}
+                  {#each { length: nCols } as _, d (d)}
+                    {@const col = colOf(d)}
+                    {@const mine = col !== null && col >= 0 && col <= 6}
+                    {@const c = { zone: 'board' as const, col: col ?? -9, row }}
+                    {@const t = col === null ? null : terrainOf(b, col, row)}
+                    {@const ok = mine && placeable(b, c)}
+                    <div
+                      class="tile"
+                      class:walk={t ? 'GTDS'.includes(t) : walk(d, row)}
+                      class:high={t === 'H'}
+                      class:special={t === 'T'}
+                      class:edge={!ok}
+                      class:other={col === null}
+                      class:ok
+                      class:over={ok && drag?.over && sameCell(drag.over, c)}
+                      data-cell={ok ? `board:${col}:${row}` : undefined}
+                      title={t === 'H' ? '高台：只能放远程' : t === 'T' ? '特殊地面：能放人，地图有特殊效果' : undefined}
+                    >
+                      {#if mine}{@render slotBody(c)}{/if}
+                    </div>
+                  {/each}
+                {/each}
+                {#if b && showRoutes}
+                  <svg class="routes" viewBox="0 0 {nCols} 5" preserveAspectRatio="none" aria-hidden="true">
+                    <defs>
+                      {#each ['walk', 'fly', 'boss'] as k (k)}
+                        <marker id="fb-ar-{k}" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
+                          <path d="M0 0L10 5L0 10z" fill={ROUTE_COLOR[k as 'walk']} />
+                        </marker>
+                      {/each}
+                    </defs>
+                    {#each ends.spawn as [x, y] (`s${x},${y}`)}<rect class="spawn" x={x + 0.1} y={y + 0.1} width="0.8" height="0.8" />{/each}
+                    {#each ends.goal as [x, y] (`g${x},${y}`)}<rect class="goal" x={x + 0.1} y={y + 0.1} width="0.8" height="0.8" />{/each}
+                    {#each routes as rt, i (i)}
+                      {#each rt.segs as pts, j (j)}
+                        <polyline
+                          points={pts}
+                          class:fly={rt.r.motion === 'fly'}
+                          class:approx={rt.r.approx}
+                          stroke={rt.color}
+                          stroke-width={rt.width}
+                          marker-end={rt.r.patrol ? undefined : `url(#fb-ar-${rt.r.boss ? 'boss' : rt.r.motion})`}
+                        />
+                      {/each}
+                    {/each}
+                    {#each b.bossSpots as p (`${p.col},${p.row}`)}
+                      {@const [x, y] = px(p)}
+                      <rect class="bspot" x={x - 0.22} y={y - 0.22} width="0.44" height="0.44" transform="rotate(45 {x} {y})" />
+                    {/each}
+                  </svg>
+                {/if}
+              </div>
+            </div>
+            <div class="bench" style:margin-left="calc(var(--axis) + {benchX0} * var(--cell))" style:width="calc(9 * var(--cell))" style:--bw="{benchW}px">
+              {#each { length: 10 } as _, i (i)}
+                {@const c = { zone: 'bench' as const, col: i + 1, row: 0 }}
+                <div class="slot" class:over={drag?.over && sameCell(drag.over, c)} data-cell="bench:{i + 1}:0">
+                  {@render slotBody(c)}
                 </div>
               {/each}
-            {/each}
-            {#if b && showRoutes}
-              <svg class="routes" viewBox="0 0 {nCols} 5" preserveAspectRatio="none" aria-hidden="true">
-                <defs>
-                  {#each ['walk', 'fly', 'boss'] as k (k)}
-                    <marker id="fb-ar-{k}" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse">
-                      <path d="M0 0L10 5L0 10z" fill={ROUTE_COLOR[k as 'walk']} />
-                    </marker>
-                  {/each}
-                </defs>
-                {#each ends.spawn as [x, y] (`s${x},${y}`)}<rect class="spawn" x={x + 0.1} y={y + 0.1} width="0.8" height="0.8" />{/each}
-                {#each ends.goal as [x, y] (`g${x},${y}`)}<rect class="goal" x={x + 0.1} y={y + 0.1} width="0.8" height="0.8" />{/each}
-                {#each routes as rt, i (i)}
-                  {#each rt.segs as pts, j (j)}
-                    <polyline
-                      points={pts}
-                      class:fly={rt.r.motion === 'fly'}
-                      class:approx={rt.r.approx}
-                      stroke={rt.color}
-                      stroke-width={rt.width}
-                      marker-end={rt.r.patrol ? undefined : `url(#fb-ar-${rt.r.boss ? 'boss' : rt.r.motion})`}
-                    />
-                  {/each}
-                {/each}
-                {#each b.bossSpots as p (`${p.col},${p.row}`)}
-                  {@const [x, y] = px(p)}
-                  <rect class="bspot" x={x - 0.22} y={y - 0.22} width="0.44" height="0.44" transform="rotate(45 {x} {y})" />
-                {/each}
-              </svg>
-            {/if}
-          </div>
-          <div class="bench" style:margin-left="calc({benchX0} * var(--cell))" style:width="calc(9 * var(--cell))" style:--bw="{benchW}px">
-            {#each { length: 10 } as _, i (i)}
-              {@const c = { zone: 'bench' as const, col: i + 1, row: 0 }}
-              <div class="slot" class:over={drag?.over && sameCell(drag.over, c)} data-cell="bench:{i + 1}:0">
-                {@render slotBody(c)}
-              </div>
-            {/each}
+            </div>
+            <div class="bench-axis" style:margin-left="calc(var(--axis) + {benchX0} * var(--cell))" style:width="calc(9 * var(--cell))">
+              {#each { length: 10 } as _, i (i)}
+                {@const slot = i + 1}
+                {@const hit = adviceBenchSlot === slot}
+                <span
+                  class="bench-label"
+                  class:hit
+                  data-advice-kind={hit ? adviceTarget?.kind : undefined}
+                  title="整备第 {slot} 格"
+                >{slot}</span>
+              {/each}
+            </div>
           </div>
         </div>
 
@@ -1034,17 +1084,95 @@
     user-select: none;
     touch-action: none;
   }
+  .stage-inner {
+    width: calc(var(--axis) + var(--n) * var(--cell));
+  }
   .sides {
     display: grid;
+    box-sizing: border-box;
     font-size: var(--fs-2xs);
     color: var(--fg-3);
     text-align: center;
     margin-bottom: 2px;
   }
+  .col-axis {
+    display: grid;
+    align-items: center;
+    height: 15px;
+    margin-bottom: 2px;
+    font-family: var(--font-term);
+    font-size: 9px;
+    line-height: 1;
+    color: var(--fg-3);
+    text-align: center;
+  }
+  .axis-corner {
+    position: relative;
+    height: 100%;
+  }
+  .axis-corner::after {
+    content: '';
+    position: absolute;
+    inset: 3px;
+    background: linear-gradient(
+      to top right,
+      transparent calc(50% - 0.5px),
+      rgb(var(--hl-rgb) / 0.14) 50%,
+      transparent calc(50% + 0.5px)
+    );
+  }
+  .board-row {
+    display: flex;
+    align-items: stretch;
+  }
+  .row-axis {
+    display: grid;
+    grid-template-rows: repeat(5, var(--cell));
+    width: var(--axis);
+    flex: none;
+    padding-right: 2px;
+    box-sizing: border-box;
+    font-family: var(--font-term);
+    font-size: 9px;
+    line-height: 1;
+    color: var(--fg-3);
+  }
+  .col-label,
+  .row-label,
+  .bench-label {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+  .col-label.hit,
+  .row-label.hit,
+  .bench-label.hit {
+    --ac: var(--mint);
+    --ac-rgb: var(--mint-rgb);
+    color: var(--ac);
+    font-weight: 700;
+    background: rgb(var(--ac-rgb) / 0.16);
+    box-shadow: inset 0 0 0 1px rgb(var(--ac-rgb) / 0.45);
+  }
+  .col-label.hit[data-advice-kind='bench'],
+  .row-label.hit[data-advice-kind='bench'],
+  .bench-label.hit[data-advice-kind='bench'] {
+    --ac: var(--gold);
+    --ac-rgb: var(--gold-rgb);
+  }
+  .col-label.hit[data-advice-kind='sell'],
+  .row-label.hit[data-advice-kind='sell'],
+  .bench-label.hit[data-advice-kind='sell'] {
+    --ac: var(--red);
+    --ac-rgb: var(--red-rgb);
+  }
   .board {
     position: relative;
     display: grid;
     grid-auto-rows: var(--cell);
+    flex: none;
     box-shadow: 0 0 0 1px var(--line);
     background: var(--bg-1);
   }
@@ -1160,6 +1288,17 @@
   }
   .slot:last-child {
     box-shadow: none;
+  }
+  .bench-axis {
+    display: grid;
+    grid-template-columns: repeat(10, 1fr);
+    height: 13px;
+    margin-top: 2px;
+    font-family: var(--font-term);
+    font-size: 9px;
+    line-height: 1;
+    color: var(--fg-3);
+    text-align: center;
   }
 
   /* 格子里的人 */
@@ -1923,5 +2062,13 @@
   .back:hover,
   .clear:hover {
     color: var(--fg-1);
+  }
+  .seg.pmode {
+    margin-right: 2px;
+  }
+  .seg.pmode button.on {
+    color: var(--mint-ink);
+    background: var(--mint);
+    font-weight: var(--fw-bold);
   }
 </style>
