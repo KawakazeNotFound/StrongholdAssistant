@@ -25,10 +25,32 @@ public sealed partial class HostApi
         var money = await _collectionHud!.ReadCoveredMoney(frame, Theme(Settings.GameTheme));
         MatchState? stateForAdvice = null;
         int? roundForAdvice = null;
+        int? deployCapForAdvice = null;
         AdaptAdvice? immediateAdvice = null;
         lock (_historyGate)
         {
             if (generation != _matchReadingGeneration || previous != (_observedRound ?? Match.Economy?.Round)) return true;
+            // Capture the previous round's real MatchState and deploy cap before CoverMatchHud clears _matchRest and masks HUD fields.
+            MatchState? preCoverState = null;
+            int? preCoverDeployCap = null;
+            if (previous is int prevRound)
+            {
+                preCoverState = GetMatchState();
+                lock (_fieldGate)
+                {
+                    if (_matchRest is { } rest && rest.Economy.Round != prevRound)
+                    {
+                        int? boardCount = preCoverState.Units.Value?.Count(u => u.Zone.Value == "board");
+                        preCoverDeployCap = boardCount.HasValue && _lastKnownRemainingDeploy is { } rd && rd.Round == prevRound
+                            ? boardCount.Value + rd.Value
+                            : null;
+                    }
+                    else
+                    {
+                        preCoverDeployCap = ResolveDeployCapLocked(preCoverState, prevRound);
+                    }
+                }
+            }
             CoverMatchHud(previous + 1, money);
             SetPhase("adapt", previous + 1, new { adapt = turnPage.Cards.Select((c, index) =>
                 new { index, id = c?.Id, name = c?.Name, desc = c?.Desc }).ToArray() });
@@ -44,10 +66,16 @@ public sealed partial class HostApi
                     immediateAdvice = new("unavailable", "尚未读到当前回合，进一次休整画面后即可推荐", 0, turnPage.Family, basis, emptyCards, [], Engine: engine);
                 }
             }
-            else
+            else if (preCoverState is not null && previous is int baseRound)
             {
-                stateForAdvice = GetMatchState();
-                roundForAdvice = previous.Value + 1;
+                roundForAdvice = baseRound + 1;
+                stateForAdvice = preCoverState with
+                {
+                    Round = NumberFact(roundForAdvice, "inferred"),
+                    Money = money is int m ? NumberFact(m, "read") : preCoverState.Money,
+                    Shop = new MatchState().Shop
+                };
+                deployCapForAdvice = preCoverDeployCap;
             }
         }
         if (immediateAdvice is not null)
@@ -60,7 +88,7 @@ public sealed partial class HostApi
         }
         else if (stateForAdvice is not null && roundForAdvice is int round)
         {
-            var advice = BuildAdaptAdvice(stateForAdvice, turnPage, round);
+            var advice = BuildAdaptAdvice(stateForAdvice, turnPage, round, deployCapForAdvice);
             lock (_historyGate)
             {
                 if (generation == _matchReadingGeneration && previous == (_observedRound ?? Match.Economy?.Round))
@@ -80,24 +108,32 @@ public sealed partial class HostApi
         return File.Exists(file) ? JsonSerializer.Deserialize<AdaptModel>(File.ReadAllText(file), JsonOptions) : null;
     }
 
-    internal AdaptAdvice BuildAdaptAdvice(MatchState s, AdaptReading page, int round)
+    internal AdaptAdvice BuildAdaptAdvice(MatchState s, AdaptReading page, int round, int? deployCap = null)
     {
         if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
         {
             string engine = Settings.ShopAdviceEngine;
             string modelsDir = Settings.AlphaArkModelsDir;
+            int? initialHp;
+            int? resolvedCap;
+            lock (_fieldGate)
+            {
+                initialHp = _shopInitialHp;
+                resolvedCap = deployCap ?? ResolveDeployCapLocked(s, s.Round.Value ?? round);
+            }
             var context = new ShopContext(
-                _shopInitialHp,
+                initialHp,
                 null,
                 null,
-                _shopActions,
-                _shopBuys,
-                _shopRefreshes,
-                s.Units.Value?.Count(u => u.Zone.Value == "board") + _matchRest?.Economy.RemainingDeploy,
-                EquipmentSlot: _equipmentSlot,
-                RoundActionsComplete: _roundActionsComplete,
-                Sells: _shopSells,
-                FreeRefreshCount: _matchRest?.Economy.FreeRefreshCount);
+                Actions: 0,
+                Buys: 0,
+                Refreshes: 0,
+                DeployCap: resolvedCap,
+                EquipmentSlot: null,
+                RoundActionsComplete: false,
+                Sells: 0,
+                FreeRefreshCount: null,
+                IsPromoOffer: false);
             lock (_shopModelGate)
             {
                 return _alphaArkPolicy.PredictCards(engine, modelsDir, s, context, page, round, _names);
