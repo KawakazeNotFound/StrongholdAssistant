@@ -87,14 +87,15 @@
     equip: 'gold',
     sell: 'warm',
   }
-  const PLACEMENT_PHASE_LABEL: Record<ShopPlacementPhase, string> = {
+  const PLACEMENT_PHASE_LABEL: Record<ShopPlacementPhase, string | null> = {
     midshop: '中途调整 · 暂不精摆',
     final: '终局精摆 · 摆完开战',
+    preview: null,
   }
   const intentDetail = $derived(act?.intentDetail?.trim() || null)
-  const intentTone = $derived(act?.intent ? INTENT_TONE[act.intent] : 'neutral')
+  const intentTone = $derived(act?.intent ? (INTENT_TONE[act.intent] ?? 'neutral') : 'neutral')
   const placementPhase = $derived(a?.status === 'ready' ? (a.placementPhase ?? null) : null)
-  const placementPhaseLabel = $derived(placementPhase ? PLACEMENT_PHASE_LABEL[placementPhase] : null)
+  const placementPhaseLabel = $derived(placementPhase ? (PLACEMENT_PHASE_LABEL[placementPhase] ?? null) : null)
   const valueText = $derived.by(() => {
     if (!engineBadge || !a || a.status !== 'ready') return null
     if (typeof a.value !== 'number' || !Number.isFinite(a.value)) return null
@@ -148,7 +149,7 @@
         <b>{label}</b>
         {#if intentDetail}<span class="intent {intentTone}">{intentDetail}</span>{/if}
         {#if placementPhaseLabel}<span class="phase" class:final={placementPhase === 'final'}>{placementPhaseLabel}</span>{/if}
-        {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale}<span class="board-hint">站位已标在下方棋盘</span>{/if}
+        {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale && (a?.placementPhase === 'midshop' || a?.placementPhase === 'final')}<span class="board-hint">站位已标在下方棋盘</span>{/if}
         {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
         {#if valueText !== null || share !== null}
           <span class="stats">

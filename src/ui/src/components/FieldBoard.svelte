@@ -119,14 +119,23 @@
     } catch {}
   })
   const moveN = $derived(field.plan ? field.plan.moves.filter((m) => !sameCell(m.from, m.to)).length : 0)
-  const alphaPhase = $derived(app.shopAdvice?.status === 'ready' ? (app.shopAdvice.placementPhase ?? null) : null)
-  const isAlphaPreview = $derived(field.plan?.goal === 'alphaark' && alphaPhase === null)
+  const isAlphaArk = $derived(field.plan?.goal === 'alphaark')
+  const alphaPhase = $derived(
+    field.plan?.phase ?? (app.settings.shopAdvice ? (app.shopAdvice?.placementPhase ?? null) : null),
+  )
+  const isAlphaPreview = $derived(
+    isAlphaArk &&
+      (alphaPhase === 'preview' ||
+        (app.shopAdvice?.status === 'ready' && alphaPhase !== 'midshop' && alphaPhase !== 'final')),
+  )
   const alphaHeading = $derived(
     alphaPhase === 'midshop'
       ? `AlphaArk 中途调整${moveN ? ` · 只挪 ${moveN} 人（暂不精摆）` : ''}`
       : alphaPhase === 'final'
         ? `AlphaArk 终局精摆${moveN ? ` · 挪 ${moveN} 人后开战` : ' · 已就位可开战'}`
-        : `AlphaArk 参考站位（先完成上方商店决策）`,
+        : isAlphaPreview
+          ? `AlphaArk 参考站位（先完成上方商店决策）`
+          : `AlphaArk 推荐站位${moveN ? ` · 挪 ${moveN} 人` : ' · 已就位'}`,
   )
   const isPreviewing = $derived(previewPlan && !!field.plan && !field.planStale && moveN > 0 && !field.sandbox)
   const showGhosts = $derived(showPlan && !isPreviewing && !isAlphaPreview)
@@ -379,6 +388,7 @@
       {#if g}
         <span class="plan" class:from-bench={g.fromZone === 'bench'}>
           <img src={asset.operator(g.operator)} alt="" draggable="false" />
+          {#if g.fromZone === 'bench'}<b class="pfrom">上</b>{/if}
           <em class="ptag">{g.operator}</em>
           {#if g.facing}<i class="dir {g.facing}"></i>{/if}
         </span>
@@ -607,7 +617,6 @@
           {#if field.plan}
             {@const pl = field.plan}
             {@const rec = pl.recommended}
-            {@const isAlphaArk = pl.goal === 'alphaark'}
             {@const worst = rec && rec.streams.length > 1 ? rec.streams.reduce((a, x) => (x.leaked > a.leaked ? x : a)) : null}
             <div class="rh">
               <b>站位推荐</b>
@@ -1167,10 +1176,26 @@
     box-shadow: 0 0 8px color-mix(in srgb, var(--mint) 55%, transparent);
     background: var(--bg-0);
   }
+  .plan.from-bench {
+    outline: 2px dashed var(--gold);
+    box-shadow: 0 0 8px color-mix(in srgb, var(--gold) 55%, transparent);
+  }
   .plan img {
     width: 100%;
     height: 100%;
     object-fit: cover;
+  }
+  .pfrom {
+    position: absolute;
+    top: -1px;
+    left: -1px;
+    padding: 0 2px;
+    font-size: max(7px, calc(var(--cell) * 0.2));
+    font-weight: 700;
+    line-height: 1.15;
+    color: var(--gold-ink);
+    background: var(--gold);
+    pointer-events: none;
   }
   .ptag {
     position: absolute;
@@ -1189,6 +1214,10 @@
     color: var(--mint-ink);
     background: color-mix(in srgb, var(--mint) 92%, black);
     pointer-events: none;
+  }
+  .plan.from-bench .ptag {
+    color: var(--gold-ink);
+    background: color-mix(in srgb, var(--gold) 92%, black);
   }
   .swap-plan {
     position: absolute;

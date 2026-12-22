@@ -817,7 +817,7 @@ export type ShopAdviceActionKind =
   | 'offer'
 
 export type ShopBuyIntent = 'field' | 'merge' | 'mergeField' | 'hold' | 'sell' | 'equip'
-export type ShopPlacementPhase = 'midshop' | 'final'
+export type ShopPlacementPhase = 'midshop' | 'final' | 'preview'
 
 export interface ShopAdviceStep {
   kind: ShopAdviceActionKind
@@ -1608,6 +1608,8 @@ export interface PlacementPlan {
   computedAt: string
   /** 这次按哪个目标算的（Settings.placementGoal 或 AlphaArk 实时决策） */
   goal: PlacementGoal | 'alphaark'
+  /** AlphaArk 站位阶段（可选）：midshop 中途调整 / final 终局精摆 / preview 参考预览 */
+  phase?: ShopPlacementPhase | null
   /** 参与推荐的每个人一条 */
   moves: PlacementMove[]
   /** 其中待确认、按第 1 名算的人数（「有 n 格是猜的」） */
