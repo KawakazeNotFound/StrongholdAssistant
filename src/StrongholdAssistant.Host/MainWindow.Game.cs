@@ -267,7 +267,7 @@ public partial class MainWindow
             _overlay.UpdatePlacement(plan);
             RefreshShopOverlay();
         });
-        _overlay.UpdatePlacement(HostApi.ToOverlayPlacement(_api.Placement));
+        _overlay.UpdatePlacement(_api.CurrentOverlayPlacement);
         // 敌人路线：识别结果在扫描线程上来，交给界面线程画
         _api.BoardRoutesChanged += routes => Dispatcher.BeginInvoke(() =>
         {

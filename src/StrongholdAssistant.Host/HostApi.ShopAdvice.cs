@@ -16,7 +16,8 @@ public sealed partial class HostApi
         ShopAdvice Advice,
         PlacementMove[] TargetMoves,
         int TotalUnits,
-        bool CapturedWhileShopOpen);
+        bool CapturedWhileShopOpen,
+        string RosterSignature);
 
     private readonly record struct FinalLockCaptureContext(
         string Engine,
@@ -26,7 +27,8 @@ public sealed partial class HostApi
         bool FinishedSpending,
         bool IsPromoOffer,
         int TotalUnits,
-        bool CapturedWhileShopOpen);
+        bool CapturedWhileShopOpen,
+        string RosterSignature);
 
     private Lazy<ShopPolicy> _shopPolicy = null!;
     private AlphaArkShopPolicy _alphaArkPolicy = null!;
@@ -74,23 +76,25 @@ public sealed partial class HostApi
     }
 
     // 清除也是带版本的消息，订阅端能忽略排队中的旧建议。
+    internal ShopAdvice? LeaveAdviceShopLocked(bool interrupted = true, bool clearMessage = true)
+    {
+        if (interrupted)
+        {
+            _countedShop = null;
+            _equipmentSlot = null;
+            _openingShopFrame = _pendingShopFrame = null;
+            _roundActionsComplete = false;
+        }
+        _priorAdviceRest = null;
+        _shopEconomyStable = false;
+        _alphaArkShopStable = false;
+        return clearMessage ? ClearShopAdviceLocked() : null;
+    }
+
     internal void LeaveAdviceShop(bool interrupted = true, bool clearMessage = true)
     {
-        ShopAdvice? cleared = null;
-        lock (_fieldGate)
-        {
-            if (interrupted)
-            {
-                _countedShop = null;
-                _equipmentSlot = null;
-                _openingShopFrame = _pendingShopFrame = null;
-                _roundActionsComplete = false;
-            }
-            _priorAdviceRest = null;
-            _shopEconomyStable = false;
-            _alphaArkShopStable = false;
-            if (clearMessage) cleared = ClearShopAdviceLocked();
-        }
+        ShopAdvice? cleared;
+        lock (_fieldGate) cleared = LeaveAdviceShopLocked(interrupted, clearMessage);
         NotifyShopAdviceCleared(cleared);
     }
 
@@ -134,6 +138,41 @@ public sealed partial class HostApi
         return new ShopAdvice(++_shopRevision, ActiveShopModelId, "unavailable", [], null, null);
     }
 
+    internal static bool IsFreeRefreshKnownZero(int? freeRefreshCount, int? refreshCost) =>
+        freeRefreshCount == 0 || (freeRefreshCount is null && refreshCost is > 0);
+
+    internal static string BuildRosterSignature(MatchState state)
+    {
+        // Deliberately excludes grid coordinates so repositioning the same roster keeps final lock intact.
+        string unitsKey = state.Units.Value is null
+            ? "null"
+            : string.Join(";", state.Units.Value
+                .Select(u =>
+                {
+                    string name = u.Operator.Value?.Name.Value ?? "";
+                    string elite = u.Elite.Value is bool e ? (e ? "1" : "0") : "?";
+                    string items = u.Equipment.Value is null
+                        ? "?"
+                        : string.Join(",", u.Equipment.Value
+                            .Select(item => $"{item.Name.Value ?? ""}:{(item.Elite.Value is bool ie ? (ie ? "1" : "0") : "?")}")
+                            .Order(StringComparer.Ordinal));
+                    return $"{name}:{elite}:[{items}]";
+                })
+                .Order(StringComparer.Ordinal));
+        string covKey = state.Covenants.Value is null
+            ? "null"
+            : string.Join(",", state.Covenants.Value
+                .Where(c => c.Layers.Value is > 0)
+                .Select(c => $"{c.Id.Value ?? ""}:{c.Layers.Value!.Value}")
+                .Order(StringComparer.Ordinal));
+        string bagKey = state.Bag.Value is null
+            ? "null"
+            : string.Join(";", state.Bag.Value
+                .Select(b => $"{b.Item.Value?.Name.Value ?? ""}:{(b.Elite.Value is bool be ? (be ? "1" : "0") : "?")}:{(b.Occluded.Value == true ? "1" : "0")}")
+                .Order(StringComparer.Ordinal));
+        return $"u={unitsKey}|c={covKey}|b={bagKey}";
+    }
+
     private AlphaArkFinalLock? TryGetActiveFinalLockLocked(
         string engine,
         string modelsDir,
@@ -143,17 +182,18 @@ public sealed partial class HostApi
     {
         if (_alphaArkFinalLock is not { } locked)
             return null;
-        int currTotalUnits = state.Units.Value?.Length ?? 0;
+        bool freeZero = IsFreeRefreshKnownZero(context.FreeRefreshCount, state.RefreshCost.Value);
+        string currRosterSig = BuildRosterSignature(state);
         bool valid =
             string.Equals(locked.Engine, engine, StringComparison.Ordinal)
             && string.Equals(locked.ModelsDir, modelsDir, StringComparison.Ordinal)
             && state.Round.Value == locked.Round
             && string.Equals(state.MapId.Value, locked.MapId, StringComparison.Ordinal)
             && state.Money.Value == 0
-            && (context.FreeRefreshCount ?? 0) == 0
+            && freeZero
             && !context.IsPromoOffer
-            && !(locked.CapturedWhileShopOpen && !shopCurrentlyOpen)
-            && currTotalUnits <= locked.TotalUnits;
+            && shopCurrentlyOpen == locked.CapturedWhileShopOpen
+            && string.Equals(currRosterSig, locked.RosterSignature, StringComparison.Ordinal);
         if (!valid)
         {
             _alphaArkFinalLock = null;
@@ -169,10 +209,11 @@ public sealed partial class HostApi
         int? effectiveRound = round ?? _matchRest?.Economy.Round ?? _fieldTracker.State?.Round;
         int? effectiveMoney = economy?.Money ?? Match.Economy?.Money;
         int? effectiveFreeRefresh = economy?.FreeRefreshCount ?? _matchRest?.Economy.FreeRefreshCount;
+        int? effectiveRefreshCost = economy?.RefreshCost ?? _matchRest?.Economy.RefreshCost;
         return effectiveRound == locked.Round
             && economy is { IsRest: true }
             && effectiveMoney == 0
-            && (effectiveFreeRefresh ?? 0) == 0
+            && IsFreeRefreshKnownZero(effectiveFreeRefresh, effectiveRefreshCost)
             && !isPromoOffer
             && string.Equals(locked.Engine, Settings.ShopAdviceEngine, StringComparison.Ordinal)
             && string.Equals(locked.ModelsDir, Settings.AlphaArkModelsDir, StringComparison.Ordinal);
@@ -274,7 +315,7 @@ public sealed partial class HostApi
         };
     }
 
-    private void NotifyShopAdviceCleared(ShopAdvice? cleared)
+    internal void NotifyShopAdviceCleared(ShopAdvice? cleared)
     {
         if (cleared is null) return;
         Changed?.Invoke("shopAdvice", cleared);
@@ -293,7 +334,7 @@ public sealed partial class HostApi
         lock (_fieldGate) return revision != _shopRevision || _shopClosed;
     }
 
-    private void ResetShopHistory()
+    internal ShopAdvice? ResetShopHistoryLocked()
     {
         _countedRound = _shopInitialHp = null;
         _matchHp = null;
@@ -304,7 +345,13 @@ public sealed partial class HostApi
         _shopHistory.Clear();
         _alphaArkRoundMemory.Reset();
         _alphaArkPolicy?.ClearLayoutCache();
-        LeaveAdviceShop();
+        return LeaveAdviceShopLocked();
+    }
+
+    private void ResetShopHistory()
+    {
+        var cleared = ResetShopHistoryLocked();
+        NotifyShopAdviceCleared(cleared);
     }
 
     private static bool SameShopFrame(RestReading a, RestReading b) =>
@@ -507,7 +554,7 @@ public sealed partial class HostApi
                     {
                         if (useAlphaArk)
                         {
-                            bool finishedSpending = state.Money.Value == 0 && (context.FreeRefreshCount ?? 0) == 0;
+                            bool finishedSpending = state.Money.Value == 0 && IsFreeRefreshKnownZero(context.FreeRefreshCount, state.RefreshCost.Value);
                             lockCapture = new FinalLockCaptureContext(
                                 engine,
                                 modelsDir,
@@ -516,7 +563,8 @@ public sealed partial class HostApi
                                 finishedSpending,
                                 context.IsPromoOffer,
                                 state.Units.Value?.Length ?? 0,
-                                CapturedWhileShopOpen: _alphaArkShopCurrentlyOpen);
+                                CapturedWhileShopOpen: _alphaArkShopCurrentlyOpen,
+                                RosterSignature: BuildRosterSignature(state));
                         }
                         var key = JsonSerializer.Serialize(new { engine, modelsDir, state, context }, JsonOptions);
                         if (_shopAdviceKey != key)
@@ -607,6 +655,14 @@ public sealed partial class HostApi
         FinalLockCaptureContext? capture = null,
         bool preserveFinalLock = false)
     {
+        string? placementPhase = useAlphaArk && advice is { Moves: { Length: > 0 } }
+            ? advice.PlacementPhase ?? (
+                advice.Status == "ready" && advice.Action?.Kind == "end" ? "final"
+                : advice.Status == "ready" && advice.Action?.Kind is not ("field" or "bench") ? "preview"
+                : null)
+            : advice.PlacementPhase;
+        if (!string.Equals(placementPhase, advice.PlacementPhase, StringComparison.Ordinal))
+            advice = advice with { PlacementPhase = placementPhase };
         bool emit;
         lock (_fieldGate)
         {
@@ -636,7 +692,8 @@ public sealed partial class HostApi
                             advice,
                             lockMoves.ToArray(),
                             c.TotalUnits,
-                            c.CapturedWhileShopOpen);
+                            c.CapturedWhileShopOpen,
+                            c.RosterSignature);
                     }
                     else if (advice.Action?.Kind != "end")
                     {
@@ -654,10 +711,6 @@ public sealed partial class HostApi
         if (!useAlphaArk) return;
         if (advice is { Moves: { Length: > 0 } moves })
         {
-            string? placementPhase = advice.PlacementPhase ?? (
-                advice.Status == "ready" && advice.Action?.Kind == "end" ? "final"
-                : advice.Status == "ready" && advice.Action?.Kind is not ("field" or "bench") ? "preview"
-                : null);
             string placementLabel;
             if (advice.Status == "ready")
             {
@@ -726,7 +779,7 @@ public sealed partial class HostApi
                     else
                     {
                         state = GetMatchState();
-                        bool finishedSpending = state.Money.Value == 0 && (_matchRest.Economy.FreeRefreshCount ?? 0) == 0;
+                        bool finishedSpending = state.Money.Value == 0 && IsFreeRefreshKnownZero(_matchRest.Economy.FreeRefreshCount, state.RefreshCost.Value);
                         bool hasBoardForLayout = state.Units.Value?.Any(u => u.Zone.Value == "board") == true
                             && !string.IsNullOrEmpty(state.MapId.Value);
 
@@ -779,7 +832,8 @@ public sealed partial class HostApi
                                     finishedSpending,
                                     IsPromoOffer: false,
                                     state.Units.Value?.Length ?? 0,
-                                    CapturedWhileShopOpen: false);
+                                    CapturedWhileShopOpen: false,
+                                    RosterSignature: BuildRosterSignature(state));
 
                                 var unitsKey = state.Units.Value is null ? null
                                     : string.Join(";", state.Units.Value

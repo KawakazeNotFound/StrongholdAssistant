@@ -15,6 +15,17 @@ public sealed partial class HostApi
     private Task _placementWork = Task.CompletedTask;
     private bool _publishingManualField;
     public PlacementResult? Placement { get { lock (_placementGate) return _placement; } }
+    internal OverlayPlacementPlan? CurrentOverlayPlacement
+    {
+        get
+        {
+            lock (_placementGate)
+            {
+                string? phase = _placement?.Goal == "alphaark" ? _alphaArkPlacementPhase : null;
+                return ToOverlayPlacement(_placement, phase);
+            }
+        }
+    }
     public event Action<OverlayPlacementPlan?>? PlacementOverlayChanged;
 
     public static OverlayPlacementPlan? ToOverlayPlacement(PlacementResult? result, string? phase = null) => result is null ? null
