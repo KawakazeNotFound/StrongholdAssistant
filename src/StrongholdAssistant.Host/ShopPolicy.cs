@@ -11,7 +11,8 @@ internal sealed record ShopAction(
     string? TargetId = null,
     string? Label = null,
     string? Intent = null,
-    string? IntentDetail = null);
+    string? IntentDetail = null,
+    FieldCell? TargetCell = null);
 internal sealed record ShopPreference(double TopShare, double? LogitGap, int LegalCount);
 internal sealed record ShopAdviceCandidate(string Kind, string Label, double Share);
 internal sealed record ShopAdviceStep(string Kind, string Label);

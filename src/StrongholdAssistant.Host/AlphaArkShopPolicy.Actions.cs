@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using ASPAssistant.Core.Models;
 using ASPAssistant.Core.Placement;
 
 namespace StrongholdAssistant.Host;
@@ -59,12 +61,86 @@ internal sealed partial class AlphaArkShopPolicy
         (item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1,
          item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1);
 
+    private static string FormatOperatorRef(
+        int uid,
+        string opName,
+        IReadOnlyDictionary<int, string> uidToOperatorName,
+        IReadOnlyDictionary<int, FieldCell>? uidToCell,
+        JsonObject? request)
+    {
+        int duplicateCount = 0;
+        foreach (string name in uidToOperatorName.Values)
+        {
+            if (string.Equals(name, opName, StringComparison.Ordinal))
+            {
+                duplicateCount++;
+                if (duplicateCount > 1)
+                    break;
+            }
+        }
+        if (duplicateCount <= 1)
+            return opName;
+
+        string? location = null;
+        if (uidToCell is not null && uidToCell.TryGetValue(uid, out var cell))
+        {
+            location = cell.Zone switch
+            {
+                "board" => $"{cell.Col + 1}列{cell.Row + 1}行",
+                "bench" => $"整备第{cell.Col}格",
+                _ => null
+            };
+        }
+
+        string? elitePrefix = null;
+        if (request is not null)
+        {
+            bool hasElite = false;
+            bool hasNormal = false;
+            bool? targetElite = null;
+            void ScanZone(JsonNode? zoneNode)
+            {
+                if (zoneNode is not JsonArray arr)
+                    return;
+                foreach (var node in arr)
+                {
+                    if (node is not JsonObject obj)
+                        continue;
+                    if (obj["name"] is not JsonValue nv || !nv.TryGetValue<string>(out string? name)
+                        || !string.Equals(name, opName, StringComparison.Ordinal))
+                        continue;
+                    if (obj["elite"] is not JsonValue ev || !ev.TryGetValue<bool>(out bool isElite))
+                        continue;
+                    if (isElite) hasElite = true;
+                    else hasNormal = true;
+                    if (obj["uid"] is JsonValue uv && uv.TryGetValue<int>(out int curUid) && curUid == uid)
+                        targetElite = isElite;
+                }
+            }
+            ScanZone(request["board"]);
+            ScanZone(request["bench"]);
+            if (hasElite && hasNormal && targetElite is bool te)
+                elitePrefix = te ? "精锐·" : "普通·";
+        }
+
+        string? qualifier = (elitePrefix, location) switch
+        {
+            (not null, not null) => $"{elitePrefix}{location}",
+            (not null, null) => elitePrefix.TrimEnd('·'),
+            (null, not null) => location,
+            _ => null
+        };
+        return qualifier is not null ? $"{opName}（{qualifier}）" : opName;
+    }
+
     internal static (string Kind, int? PhysicalSlot, string? TargetName, string Label) DescribeAction(
         JsonElement item,
         IReadOnlyDictionary<int, int> alphaIdxToPhysicalSlot,
         IReadOnlyDictionary<int, string> shopIdxToCardName,
         IReadOnlyDictionary<int, string> uidToOperatorName,
-        IReadOnlyDictionary<int, string> uidToBagName)
+        IReadOnlyDictionary<int, string> uidToBagName,
+        IReadOnlyDictionary<int, FieldCell>? uidToCell = null,
+        JsonObject? request = null)
     {
         string rawKind = GetActionKind(item);
         switch (rawKind)
@@ -89,19 +165,22 @@ internal sealed partial class AlphaArkShopPolicy
             {
                 int uid = GetActionUid(item);
                 string? opName = uidToOperatorName.GetValueOrDefault(uid);
-                return ("sell", null, opName, opName is not null ? $"卖出 {opName}" : "卖出干员");
+                string? opRef = opName is not null ? FormatOperatorRef(uid, opName, uidToOperatorName, uidToCell, request) : null;
+                return ("sell", null, opName, opRef is not null ? $"卖出 {opRef}" : "卖出干员");
             }
             case "field":
             {
                 int uid = GetActionUid(item);
                 string? opName = uidToOperatorName.GetValueOrDefault(uid);
-                return ("field", null, opName, opName is not null ? $"上场 {opName}" : "上场干员");
+                string? opRef = opName is not null ? FormatOperatorRef(uid, opName, uidToOperatorName, uidToCell, request) : null;
+                return ("field", null, opName, opRef is not null ? $"上场 {opRef}" : "上场干员");
             }
             case "bench":
             {
                 int uid = GetActionUid(item);
                 string? opName = uidToOperatorName.GetValueOrDefault(uid);
-                return ("bench", null, opName, opName is not null ? $"下场 {opName}" : "下场干员");
+                string? opRef = opName is not null ? FormatOperatorRef(uid, opName, uidToOperatorName, uidToCell, request) : null;
+                return ("bench", null, opName, opRef is not null ? $"下场 {opRef}" : "下场干员");
             }
             case "end":
                 return ("end", null, null, "结束回合");
@@ -110,11 +189,12 @@ internal sealed partial class AlphaArkShopPolicy
                 var (itemUid, targetUid) = GetActionEquipUids(item);
                 string? itemName = uidToBagName.GetValueOrDefault(itemUid);
                 string? opName = uidToOperatorName.GetValueOrDefault(targetUid);
-                string label = (itemName, opName) switch
+                string? opRef = opName is not null ? FormatOperatorRef(targetUid, opName, uidToOperatorName, uidToCell, request) : null;
+                string label = (itemName, opRef) switch
                 {
-                    (not null, not null) => $"装备 {itemName} → {opName}",
+                    (not null, not null) => $"装备 {itemName} → {opRef}",
                     (not null, null) => $"装备 {itemName}",
-                    (null, not null) => $"给 {opName} 装备道具",
+                    (null, not null) => $"给 {opRef} 装备道具",
                     _ => "装备道具"
                 };
                 return ("equip", null, opName, label);
@@ -167,7 +247,9 @@ internal sealed partial class AlphaArkShopPolicy
             built.AlphaIdxToPhysicalSlot,
             built.ShopIdxToCardName,
             built.UidToOperatorName,
-            built.UidToBagName);
+            built.UidToBagName,
+            built.UidToCell,
+            built.Request);
 
         switch (kind)
         {
@@ -182,6 +264,7 @@ internal sealed partial class AlphaArkShopPolicy
             case "field":
             {
                 int uid = GetActionUid(item);
+                FieldCell? targetCell = built.UidToCell.TryGetValue(uid, out var fc) ? fc : null;
                 PlacementMove[]? moves = null;
                 if (enrichLayout && built.Map.Length > 0 && uid >= 0)
                 {
@@ -189,24 +272,37 @@ internal sealed partial class AlphaArkShopPolicy
                         isStale, budget, out engineFaulted);
                     if (layoutMoves is { Length: > 0 })
                     {
-                        var target = layoutMoves.FirstOrDefault(m => built.UidToCell.TryGetValue(uid, out var fc) && m.From == fc) ?? layoutMoves[0];
+                        var target = layoutMoves.FirstOrDefault(m => targetCell is not null && m.From == targetCell) ?? layoutMoves[0];
                         label = FormatFieldLabel(label, target);
                         moves = [target, .. layoutMoves.Where(m => m != target)];
                     }
                 }
-                return (new("field", null, targetName, label), moves);
+                return (new("field", null, targetName, label, TargetCell: targetCell), moves);
             }
             case "bench":
             {
                 int uid = GetActionUid(item);
+                FieldCell? targetCell = built.UidToCell.TryGetValue(uid, out var fromCell) ? fromCell : null;
                 PlacementMove[]? moves = null;
-                if (enrichLayout && targetName is not null && built.UidToCell.TryGetValue(uid, out var fromCell))
+                if (enrichLayout && targetName is not null && targetCell is not null)
                 {
                     int freeCol = Enumerable.Range(1, BenchSlots).FirstOrDefault(c => !built.OccupiedBenchCols.Contains(c));
                     if (freeCol > 0)
-                        moves = [new PlacementMove(targetName, fromCell, new("bench", freeCol, 0), null)];
+                        moves = [new PlacementMove(targetName, targetCell, new("bench", freeCol, 0), null)];
                 }
-                return (new("bench", null, targetName, label), moves);
+                return (new("bench", null, targetName, label, TargetCell: targetCell), moves);
+            }
+            case "sell":
+            {
+                int uid = GetActionUid(item);
+                FieldCell? targetCell = built.UidToCell.TryGetValue(uid, out var fc) ? fc : null;
+                return (new("sell", null, targetName, label, TargetCell: targetCell), null);
+            }
+            case "equip":
+            {
+                var (_, targetUid) = GetActionEquipUids(item);
+                FieldCell? targetCell = built.UidToCell.TryGetValue(targetUid, out var fc) ? fc : null;
+                return (new("equip", null, targetName, label, TargetCell: targetCell), null);
             }
             case "end":
             {

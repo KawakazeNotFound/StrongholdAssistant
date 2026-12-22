@@ -124,19 +124,15 @@
   const alphaPhase = $derived(
     field.plan?.phase ?? (app.settings.shopAdvice ? (app.shopAdvice?.placementPhase ?? null) : null),
   )
-  const isAlphaPreview = $derived(
-    isAlphaArk &&
-      (alphaPhase === 'preview' ||
-        (app.shopAdvice?.status === 'ready' && alphaPhase !== 'midshop' && alphaPhase !== 'final')),
-  )
+  const isAlphaPreview = $derived(isAlphaArk && alphaPhase !== 'midshop' && alphaPhase !== 'final')
   const alphaHeading = $derived(
     alphaPhase === 'midshop'
       ? `AlphaArk 中途调整${moveN ? ` · 只挪 ${moveN} 人（暂不精摆）` : ''}`
       : alphaPhase === 'final'
         ? `AlphaArk 终局精摆${moveN ? ` · 挪 ${moveN} 人后开战` : ' · 已就位可开战'}`
-        : isAlphaPreview
-          ? `AlphaArk 参考站位（先完成上方商店决策）`
-          : `AlphaArk 推荐站位${moveN ? ` · 挪 ${moveN} 人` : ' · 已就位'}`,
+        : app.shopAdvice?.status === 'unavailable' && app.shopAdvice.missingInputs.includes('shopClosed')
+          ? '等待展开商店（当前暂不推荐摆位）'
+          : '先完成上方商店决策（暂不推荐摆位）',
   )
   type Facing = NonNullable<PlacementMove['facing']>
   interface FinalPreviewUnit {
@@ -246,6 +242,24 @@
   })
 
   const showGhosts = $derived(showPlan && !previewPlan && !isAlphaPreview)
+  const adviceTarget = $derived.by(() => {
+    if (!app.settings.shopAdvice || app.shopAdvice?.status !== 'ready' || finalViewActive) return null
+    const action = app.shopAdvice.action
+    const targetCell = action?.targetCell
+    if (!action || !targetCell) return null
+    const tag =
+      action.kind === 'bench'
+        ? '下场'
+        : action.kind === 'sell'
+          ? '卖出'
+          : action.kind === 'field'
+            ? '上场'
+            : action.kind === 'equip'
+              ? '装备'
+              : null
+    if (!tag) return null
+    return { cell: targetCell, kind: action.kind as 'bench' | 'sell' | 'field' | 'equip', tag }
+  })
   const isPlanSrc = (u: FieldUnit) =>
     showGhosts && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
   const cellEntries = (c: FieldCell) => {
@@ -474,18 +488,21 @@
         <b>{[...s.name][0]}</b>
       </span>
     {:else if x}
+      {@const hit = adviceTarget && sameCell(x.at, adviceTarget.cell) ? adviceTarget : null}
       <button
         class="unit"
         class:moved={!sameCell(x.at, x.unit)}
         class:plan-src={isPlanSrc(x.unit)}
         class:has-stack={extras.length > 0}
+        class:advice-hit={!!hit}
         class:sel={sel === cellKey(x.unit)}
         class:dragging={drag?.moved && drag.unit === x.unit}
+        data-advice-kind={hit?.kind}
         onpointerdown={(e) => down(e, x.unit)}
         onpointermove={moveP}
         onpointerup={up}
         onpointercancel={() => (drag = null)}
-        title="{unitName(x.unit)} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{extras.length ? ` · 同格冲突（+${extras.length}）：${stackNames}` : ''}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
+        title="{unitName(x.unit)} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{extras.length ? ` · 同格冲突（+${extras.length}）：${stackNames}` : ''}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}{hit ? ` · AI 建议：${hit.tag}` : ''}。点一下改是谁，拖动可以推演站位"
       >
         {@render unitFace(x.unit)}
         {#if x.at.zone === 'board' && facingOf(x.unit, x.at)}<i class="dir {facingOf(x.unit, x.at)}"></i>{/if}
@@ -497,6 +514,9 @@
         {/if}
         {#if extras.length}
           <em class="stack-badge" title="同格叠子（共 {extras.length + 1} 名）：{stackNames}">+{extras.length}</em>
+        {/if}
+        {#if hit}
+          <em class="advice-pill">{hit.tag}</em>
         {/if}
       </button>
     {:else if c.zone === 'bench' || placeable(b, c)}
@@ -773,16 +793,18 @@
               {:else if isAlphaArk}<em class="mv">{alphaHeading}</em>
               {:else if pl.goal !== goal}<em class="stale">正在按「{GOALS.find((g) => g.id === goal)?.label}」重算…</em>
               {:else}<em class="mv">{moveN ? `游戏里要挪 ${moveN} 人` : '现在就是推荐站位'}</em>{/if}
-              <span class="sp"></span>
-              <button class="chip" class:on={showPlan} onclick={() => (showPlan = !showPlan)}><i></i>虚影</button>
-              {#if moveN}<button class="act" onclick={() => field.applyPlan()} title="在这块小棋盘上照推荐摆着看，不动游戏"><Icon name="magic" size={13} />小棋盘上摆</button>{/if}
-              {#if moveN && control.settings.enabled}
-                <button
-                  class="act game"
-                  disabled={field.planStale || (!isAlphaArk && pl.goal !== goal) || control.running}
-                  title={field.planStale ? '场上变了，等重新算完再摆' : control.running ? '上一批操作还没做完' : `在游戏里照推荐挪这 ${moveN} 人（${MODES.find((m) => m.id === control.settings.mode)?.label}）`}
-                  onclick={() => control.run(() => api.runPlacement())}
-                ><Icon name="play" size={12} />游戏里摆</button>
+              {#if !isAlphaPreview}
+                <span class="sp"></span>
+                <button class="chip" class:on={showPlan} onclick={() => (showPlan = !showPlan)}><i></i>虚影</button>
+                {#if moveN}<button class="act" onclick={() => field.applyPlan()} title="在这块小棋盘上照推荐摆着看，不动游戏"><Icon name="magic" size={13} />小棋盘上摆</button>{/if}
+                {#if moveN && control.settings.enabled}
+                  <button
+                    class="act game"
+                    disabled={field.planStale || (!isAlphaArk && pl.goal !== goal) || control.running}
+                    title={field.planStale ? '场上变了，等重新算完再摆' : control.running ? '上一批操作还没做完' : `在游戏里照推荐挪这 ${moveN} 人（${MODES.find((m) => m.id === control.settings.mode)?.label}）`}
+                    onclick={() => control.run(() => api.runPlacement())}
+                  ><Icon name="play" size={12} />游戏里摆</button>
+                {/if}
               {/if}
             </div>
             {#if rec}
@@ -1491,6 +1513,81 @@
     bottom: 0;
     right: auto;
     left: -1px;
+  }
+  /* AI 建议精确目标格高亮（下场 / 卖出 / 上场 / 装备） */
+  .unit.advice-hit {
+    --ac: var(--mint);
+    --ac-rgb: var(--mint-rgb);
+    --ac-ink: var(--mint-ink);
+    z-index: 4;
+  }
+  .unit.advice-hit[data-advice-kind='bench'] {
+    --ac: var(--gold);
+    --ac-rgb: var(--gold-rgb);
+    --ac-ink: var(--gold-ink);
+  }
+  .unit.advice-hit[data-advice-kind='sell'] {
+    --ac: var(--red);
+    --ac-rgb: var(--red-rgb);
+    --ac-ink: var(--fg-0);
+  }
+  .unit.advice-hit .face {
+    outline: 2px solid var(--ac);
+    outline-offset: 0;
+    box-shadow:
+      0 0 10px rgb(var(--ac-rgb) / 0.72),
+      0 0 3px rgb(var(--ac-rgb) / 0.9),
+      inset 0 -2px 0 var(--c);
+    animation: advice-breathe 1.6s ease-in-out infinite;
+  }
+  @keyframes advice-breathe {
+    50% {
+      box-shadow:
+        0 0 15px rgb(var(--ac-rgb) / 0.95),
+        0 0 5px rgb(var(--ac-rgb) / 1),
+        inset 0 -2px 0 var(--c);
+    }
+  }
+  .advice-pill {
+    position: absolute;
+    top: -6px;
+    right: -5px;
+    z-index: 7;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: max(13px, calc(var(--cell) * 0.34));
+    padding: 0 3px;
+    border-radius: 3px;
+    font-style: normal;
+    font-size: max(8px, calc(var(--cell) * 0.22));
+    font-weight: 700;
+    line-height: 1;
+    white-space: nowrap;
+    color: var(--ac-ink);
+    background: var(--ac);
+    box-shadow:
+      0 0 0 1px var(--bg-0),
+      0 1px 6px rgb(var(--ac-rgb) / 0.75);
+    pointer-events: none;
+  }
+  .unit.advice-hit .stack-badge {
+    top: auto;
+    right: auto;
+    bottom: -3px;
+    left: -3px;
+  }
+  .unit.advice-hit:not(.has-stack) .face:not(.unknown) .q {
+    top: auto;
+    right: auto;
+    bottom: 0;
+    left: -1px;
+  }
+  .unit.advice-hit.has-stack .face:not(.unknown) .q {
+    top: -1px;
+    right: auto;
+    left: 50%;
+    translate: -50% 0;
   }
   .sbx.preview-note {
     color: var(--mint);

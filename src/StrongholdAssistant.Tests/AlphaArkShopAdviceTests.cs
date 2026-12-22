@@ -2712,6 +2712,53 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.NotEmpty(layer.Children.Cast<System.Windows.UIElement>());
     });
 
+    [Fact]
+    public async Task CompleteShopAdvicePublish_UnavailableShopClosedMovesAreMarkedPreview()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var api = await HostApi.CreateAsync(Data, dir.FullName);
+        try
+        {
+            api.SaveSettings(api.Settings with { ShopAdvice = true, ShopAdviceEngine = "alphaark_bloodwolf" });
+            var fieldGate = typeof(HostApi).GetField("_fieldGate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(api)!;
+            var revisionField = typeof(HostApi).GetField("_shopRevision",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var tracker = (FieldTracker)typeof(HostApi).GetField("_fieldTracker",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(api)!;
+            var publishMethod = typeof(HostApi).GetMethod("CompleteShopAdvicePublish",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+            var cell = new FieldCell("board", 1, 1);
+            lock (fieldGate)
+            {
+                tracker.Observe(new FieldObservation(DateTimeOffset.UtcNow, true, "m01", 6,
+                    new Dictionary<FieldCell, int> { [cell] = 2 }, MainScreen: true), recognize: true, force: true);
+                tracker.SetOperator(cell, "卡达", DateTimeOffset.UtcNow);
+                revisionField.SetValue(api, 7L);
+            }
+
+            ShopAdvice? emittedAdvice = null;
+            OverlayPlacementPlan? emittedOverlay = null;
+            api.Changed += (name, val) => { if (name == "shopAdvice") emittedAdvice = (ShopAdvice)val; };
+            api.PlacementOverlayChanged += plan => emittedOverlay = plan;
+
+            var shopClosedAdvice = new ShopAdvice(7L, "alphaark_bloodwolf", "unavailable", ["shopClosed"], null, null,
+                Moves: [new PlacementMove("卡达", cell, new("board", 2, 1), "right")]);
+            publishMethod.Invoke(api, [7L, shopClosedAdvice, true, null, 6, false, true, null, false]);
+
+            Assert.NotNull(emittedAdvice);
+            Assert.Equal("preview", emittedAdvice!.PlacementPhase);
+            Assert.NotNull(emittedOverlay);
+            Assert.Equal("preview", emittedOverlay!.Phase);
+        }
+        finally
+        {
+            api.CloseShopAdvice();
+            dir.Delete(true);
+        }
+    }
+
     [LiveAlphaArkFact("alphaark_bloodwolf")]
     public void LiveBloodwolf_RoundFieldedMaskBlocksImmediateBenchReversal()
     {
@@ -3509,5 +3556,145 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Null(req);
         Assert.Equal(0, readableCount);
         Assert.Equal("noReadableCards", fatalReason);
+    }
+
+    [Fact]
+    public void MapAction_DisambiguatesDuplicateOperatorsAndSetsTargetCell()
+    {
+        var catalog = new AlphaArkCatalog(
+            Operators: new(StringComparer.Ordinal) { "陨星", "杰克", "慕斯" },
+            Items: new(StringComparer.Ordinal) { "维式重锤", "随身身份牌" });
+        var bag = MatchFact<MatchBagSlot[]?>.Of(
+        [
+            new()
+            {
+                Slot = MatchFact<int?>.Of(0),
+                Item = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of("随身身份牌") }),
+                Occluded = MatchFact<bool?>.Of(false)
+            }
+        ]);
+
+        // Case 1: Mixed elite status across board and bench duplicates ("陨星").
+        var mixedState = SimpleOpenShopState(
+        [
+            BoardMatchUnit(1, 1, "陨星", elite: true),  // uid 208 -> 2列2行
+            BenchMatchUnit(3, "陨星", elite: false),    // uid 102 -> 整备第3格
+            BoardMatchUnit(0, 0, "杰克", elite: false), // uid 200 (single copy)
+            BenchMatchUnit(2, "慕斯", elite: false)     // uid 101 (single copy)
+        ]) with { Bag = bag };
+        var mixedBuilt = AlphaArkShopPolicy.BuildRankRequest(
+            mixedState, new(30, null, null, DeployCap: 3), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(mixedBuilt.Request);
+
+        var (benchMixed, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"bench","uid":208}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("下场 陨星（精锐·2列2行）", benchMixed.Label);
+        Assert.Equal("陨星", benchMixed.TargetId);
+        Assert.Equal(new FieldCell("board", 1, 1), benchMixed.TargetCell);
+
+        var (fieldMixed, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"field","uid":102}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("上场 陨星（普通·整备第3格）", fieldMixed.Label);
+        Assert.Equal("陨星", fieldMixed.TargetId);
+        Assert.Equal(new FieldCell("bench", 3, 0), fieldMixed.TargetCell);
+
+        var (sellMixed, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"sell","uid":208}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("卖出 陨星（精锐·2列2行）", sellMixed.Label);
+        Assert.Equal("陨星", sellMixed.TargetId);
+        Assert.Equal(new FieldCell("board", 1, 1), sellMixed.TargetCell);
+
+        var (equipMixed, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"equip","item":300,"target":102}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("装备 随身身份牌 → 陨星（普通·整备第3格）", equipMixed.Label);
+        Assert.Equal("陨星", equipMixed.TargetId);
+        Assert.Equal(new FieldCell("bench", 3, 0), equipMixed.TargetCell);
+
+        var stopSteps = AlphaArkShopPolicy.BuildStopPlanSteps(
+            ParseJson("""{"kind":"sell","uid":208}"""), "sell", mixedBuilt);
+        var stopStep = Assert.Single(stopSteps!);
+        Assert.Equal("sell", stopStep.Kind);
+        Assert.Equal("卖出 陨星（精锐·2列2行）", stopStep.Label);
+
+        // Single-copy operators keep concise labels while still populating TargetCell.
+        var (sellSingle, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"sell","uid":200}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("卖出 杰克", sellSingle.Label);
+        Assert.Equal(new FieldCell("board", 0, 0), sellSingle.TargetCell);
+
+        var (fieldSingle, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"field","uid":101}"""), mixedBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("上场 慕斯", fieldSingle.Label);
+        Assert.Equal(new FieldCell("bench", 2, 0), fieldSingle.TargetCell);
+
+        // Case 2: Same elite status duplicates omit elite prefix and disambiguate by position only.
+        var sameEliteState = SimpleOpenShopState(
+        [
+            BoardMatchUnit(1, 1, "陨星", elite: false), // uid 208 -> 2列2行
+            BoardMatchUnit(4, 2, "陨星", elite: false), // uid 218 -> 5列3行
+            BenchMatchUnit(3, "陨星", elite: false)     // uid 102 -> 整备第3格
+        ]) with { Bag = bag };
+        var sameEliteBuilt = AlphaArkShopPolicy.BuildRankRequest(
+            sameEliteState, new(30, null, null, DeployCap: 3), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(sameEliteBuilt.Request);
+
+        var (sellSame, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"sell","uid":208}"""), sameEliteBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("卖出 陨星（2列2行）", sellSame.Label);
+        Assert.Equal(new FieldCell("board", 1, 1), sellSame.TargetCell);
+
+        var (benchSame, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"bench","uid":218}"""), sameEliteBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("下场 陨星（5列3行）", benchSame.Label);
+        Assert.Equal(new FieldCell("board", 4, 2), benchSame.TargetCell);
+
+        var (equipSame, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"equip","item":300,"target":102}"""), sameEliteBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("装备 随身身份牌 → 陨星（整备第3格）", equipSame.Label);
+        Assert.Equal(new FieldCell("bench", 3, 0), equipSame.TargetCell);
+
+        // Case 3: Unknown elite on sibling copy must not fabricate an elite/normal prefix.
+        var unknownEliteState = SimpleOpenShopState(
+        [
+            BoardMatchUnit(1, 1, "陨星", elite: true), // uid 208 -> 2列2行
+            BenchMatchUnit(3, "陨星", elite: null)     // uid 102 -> unknown elite
+        ]);
+        var unknownEliteBuilt = AlphaArkShopPolicy.BuildRankRequest(
+            unknownEliteState, new(30, null, null, DeployCap: 3), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(unknownEliteBuilt.Request);
+
+        var (sellUnknownElite, _) = AlphaArkShopPolicy.MapAction(
+            ParseJson("""{"kind":"sell","uid":208}"""), unknownEliteBuilt, null, null!, enrichLayout: false);
+        Assert.Equal("卖出 陨星（2列2行）", sellUnknownElite.Label);
+        Assert.Equal(new FieldCell("board", 1, 1), sellUnknownElite.TargetCell);
+    }
+
+    [Fact]
+    public void DescribeAction_DuplicateWithoutCellsUsesEliteQualifierOrPlainName()
+    {
+        var uidToOp = new Dictionary<int, string> { [208] = "陨星", [102] = "陨星" };
+        var request = new JsonObject
+        {
+            ["board"] = new JsonArray(new JsonObject { ["uid"] = 208, ["name"] = "陨星", ["elite"] = true }),
+            ["bench"] = new JsonArray(new JsonObject { ["uid"] = 102, ["name"] = "陨星", ["elite"] = false })
+        };
+
+        var (_, _, _, withEliteOnly) = AlphaArkShopPolicy.DescribeAction(
+            ParseJson("""{"kind":"sell","uid":208}"""),
+            new Dictionary<int, int>(),
+            new Dictionary<int, string>(),
+            uidToOp,
+            new Dictionary<int, string>(),
+            uidToCell: null,
+            request: request);
+        Assert.Equal("卖出 陨星（精锐）", withEliteOnly);
+
+        var (_, _, _, plainNoCellNoReq) = AlphaArkShopPolicy.DescribeAction(
+            ParseJson("""{"kind":"sell","uid":208}"""),
+            new Dictionary<int, int>(),
+            new Dictionary<int, string>(),
+            uidToOp,
+            new Dictionary<int, string>());
+        Assert.Equal("卖出 陨星", plainNoCellNoReq);
     }
 }

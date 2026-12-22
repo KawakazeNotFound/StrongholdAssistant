@@ -27,7 +27,9 @@ internal sealed partial class AlphaArkShopPolicy
                 built.AlphaIdxToPhysicalSlot,
                 built.ShopIdxToCardName,
                 built.UidToOperatorName,
-                built.UidToBagName);
+                built.UidToBagName,
+                built.UidToCell,
+                built.Request);
             return [new ShopAdviceStep(mappedKind, mappedLabel)];
         }
 

@@ -842,6 +842,7 @@ export interface ShopAdvice {
     /** 买干员时为 MatchState 原始槽位 0～5 及商品 ID。 */
     shopSlot: number | null
     targetId: string | null
+    targetCell?: FieldCell | null
     label?: string | null
     intent?: ShopBuyIntent | null
     intentDetail?: string | null
