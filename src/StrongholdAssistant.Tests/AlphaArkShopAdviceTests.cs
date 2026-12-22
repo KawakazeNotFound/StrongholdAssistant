@@ -1718,6 +1718,10 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
             var keyField = typeof(HostApi).GetField("_shopAdviceKey",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var revField = typeof(HostApi).GetField("_shopRevision",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var fieldGate = typeof(HostApi).GetField("_fieldGate",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(api)!;
             var versionField = typeof(HostApi).GetField("_shopStateVersion",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
 
@@ -1728,9 +1732,13 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 
             var seeded = new ShopAdvice(10, "alphaark_alldiy", "ready", [],
                 new("field", null, "烈夏", "上场 烈夏"), new(0.9, 1.5, 3));
-            lastField.SetValue(api, seeded);
-            keyField.SetValue(api, "drag-freeze-key");
-            api.PublishAlphaArkPlacement([new PlacementMove("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")], "上场 烈夏");
+            lock (fieldGate)
+            {
+                revField.SetValue(api, 10L);
+                lastField.SetValue(api, seeded);
+                keyField.SetValue(api, "drag-freeze-key");
+            }
+            api.PublishAlphaArkPlacement([new PlacementMove("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")], "上场 烈夏", adviceRevision: 10L);
 
             long versionBeforeDrag = (long)versionField.GetValue(api)!;
 
@@ -1973,5 +1981,142 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Assert.Equal(staleBasedOn, api.Placement!.BasedOn);
         }
         finally { api.CloseShopAdvice(); dir.Delete(true); }
+    }
+
+    [Fact]
+    public void BuildRankRequest_PopulatesBagAndUnknownBag_AndMapsEquipActionLabel()
+    {
+        var catalog = new AlphaArkCatalog(
+            Operators: new(StringComparer.Ordinal) { "镜匠", "霜叶" },
+            Items: new(StringComparer.Ordinal) { "随身身份牌", "维式重锤" });
+
+        var state = new MatchState
+        {
+            ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
+            Round = MatchFact<int?>.Of(4),
+            Level = MatchFact<int?>.Of(2),
+            Money = MatchFact<int?>.Of(5),
+            MapId = MatchFact<string?>.Of("m05"),
+            Units = MatchFact<MatchUnit[]?>.Of(
+            [
+                new()
+                {
+                    Zone = MatchFact<string?>.Of("board"),
+                    Col = MatchFact<int?>.Of(4),
+                    Row = MatchFact<int?>.Of(2),
+                    Operator = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of("镜匠") }),
+                    Elite = MatchFact<bool?>.Of(false),
+                    Dir = MatchFact<string?>.Of("right")
+                }
+            ]),
+            Bag = MatchFact<MatchBagSlot[]?>.Of(
+            [
+                new()
+                {
+                    Slot = MatchFact<int?>.Of(3),
+                    Item = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of("随身身份牌") }),
+                    Elite = MatchFact<bool?>.Of(false),
+                    Occluded = MatchFact<bool?>.Of(false)
+                },
+                new()
+                {
+                    Slot = MatchFact<int?>.Of(1),
+                    Item = MatchFact<MatchEntity?>.Unknown,
+                    Occluded = MatchFact<bool?>.Of(true)
+                },
+                new()
+                {
+                    Slot = MatchFact<int?>.Of(2),
+                    Item = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of("不在目录中的道具") }),
+                    Occluded = MatchFact<bool?>.Of(false)
+                }
+            ]),
+            Shop = [new() { Bought = MatchFact<bool?>.Of(true) }, ItemCard("维式重锤"), OpCard("霜叶"), OpCard("镜匠"), new() { Bought = MatchFact<bool?>.Of(true) }, new() { Bought = MatchFact<bool?>.Of(true) }]
+        };
+
+        var built = AlphaArkShopPolicy.BuildRankRequest(state, new(30, null, null), catalog, LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(built.Request);
+
+        var bag = built.Request!["bag"]!.AsArray();
+        var bagItem = Assert.Single(bag)!.AsObject();
+        Assert.Equal(303, bagItem["uid"]!.GetValue<int>());
+        Assert.Equal("随身身份牌", bagItem["name"]!.GetValue<string>());
+        Assert.Equal(3, bagItem["slot"]!.GetValue<int>());
+        Assert.False(bagItem["elite"]!.GetValue<bool>());
+
+        var unknownBag = built.Request["unknown_bag"]!.AsArray().Select(n => n!.GetValue<int>()).OrderBy(x => x).ToArray();
+        Assert.Equal([1, 2], unknownBag);
+
+        // target uid for board(4,2) = 200 + 2 * 7 + 4 = 218
+        using var equipDoc = JsonDocument.Parse("""{"kind":"equip","item":303,"target":218}""");
+        var (action, _) = AlphaArkShopPolicy.MapAction(equipDoc.RootElement, built, null, null!, enrichLayout: false);
+        Assert.Equal("equip", action.Kind);
+        Assert.Equal("镜匠", action.TargetId);
+        Assert.Equal("装备 随身身份牌 → 镜匠", action.Label);
+    }
+
+    [LiveAlphaArkFact("alphaark_bloodwolf")]
+    public void LiveAlphaArkBloodwolf_AcceptsBagAndUnknownBag()
+    {
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
+        var status = AlphaArkRuntime.CheckStatus("alphaark_bloodwolf", modelsDir);
+        Assert.True(status.Available, status.Reason);
+
+        using var proc = new AlphaArkProcess(AlphaArkRuntime.GetDescriptor("alphaark_bloodwolf")!, status.Directory!);
+        var catalog = proc.EnsureCatalog();
+        var metadata = AlphaArkModelMetadata.Load(status.Directory!);
+
+        string op = catalog.Operators.First();
+        string item = catalog.Items.Contains("随身身份牌") ? "随身身份牌" : catalog.Items.First();
+
+        var state = new MatchState
+        {
+            ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
+            Round = MatchFact<int?>.Of(4),
+            Level = MatchFact<int?>.Of(2),
+            Money = MatchFact<int?>.Of(4),
+            MapId = MatchFact<string?>.Of("m05"),
+            Hp = MatchFact<int?>.Of(30),
+            UpgradeCost = MatchFact<int?>.Of(6),
+            RefreshCost = MatchFact<int?>.Of(2),
+            Frozen = MatchFact<bool?>.Of(false),
+            Units = MatchFact<MatchUnit[]?>.Of(
+            [
+                new()
+                {
+                    Zone = MatchFact<string?>.Of("board"),
+                    Col = MatchFact<int?>.Of(3),
+                    Row = MatchFact<int?>.Of(1),
+                    Operator = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of(op) }),
+                    Elite = MatchFact<bool?>.Of(false),
+                    Dir = MatchFact<string?>.Of("right")
+                }
+            ]),
+            Bag = MatchFact<MatchBagSlot[]?>.Of(
+            [
+                new()
+                {
+                    Slot = MatchFact<int?>.Of(3),
+                    Item = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of(item) }),
+                    Occluded = MatchFact<bool?>.Of(false)
+                },
+                new()
+                {
+                    Slot = MatchFact<int?>.Of(0),
+                    Item = MatchFact<MatchEntity?>.Unknown,
+                    Occluded = MatchFact<bool?>.Of(true)
+                }
+            ]),
+            Shop = Enumerable.Range(0, 6).Select(_ => new MatchCard { Bought = MatchFact<bool?>.Of(true) }).ToArray()
+        };
+
+        var built = AlphaArkShopPolicy.BuildRankRequest(state, new(30, null, null, DeployCap: 4), catalog, LoadCovenantIdToName(), metadata);
+        Assert.NotNull(built.Request);
+        Assert.Single(built.Request!["bag"]!.AsArray());
+        Assert.Single(built.Request["unknown_bag"]!.AsArray());
+
+        var result = proc.Call(built.Request);
+        Assert.True(result.TryGetProperty("ranked", out var ranked) && ranked.ValueKind == JsonValueKind.Array && ranked.GetArrayLength() > 0);
+        output.WriteLine($"alphaark_bloodwolf ranked count={ranked.GetArrayLength()} top={ranked[0]}");
     }
 }

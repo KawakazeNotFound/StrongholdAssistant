@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -46,12 +45,17 @@ internal sealed class AlphaArkModelMetadata
         return BossByEnemyKey.TryGetValue(enemyId, out var bossId) ? bossId : null;
     }
 
-    private static readonly ConcurrentDictionary<string, AlphaArkModelMetadata> Cache = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxMetadataCacheEntries = 32;
+    private static readonly BoundedLruCache<AlphaArkModelMetadata> Cache = new(MaxMetadataCacheEntries, StringComparer.OrdinalIgnoreCase);
 
     public static AlphaArkModelMetadata Load(string variantDir)
     {
         string key = Path.GetFullPath(variantDir);
-        return Cache.GetOrAdd(key, LoadUncached);
+        if (Cache.TryGet(key, out var cached))
+            return cached;
+        var loaded = LoadUncached(key);
+        Cache.Set(key, loaded);
+        return loaded;
     }
 
     private static AlphaArkModelMetadata LoadUncached(string variantDir)
@@ -209,7 +213,8 @@ internal static class AlphaArkRuntime
     internal const string ModelsDirEnvVar = "ALPHAARK_MODELS_DIR";
     internal const int ExpectedApiVersion = 1;
 
-    private static readonly ConcurrentDictionary<string, (long Length, long LastWriteTicks, string Hash)> Sha256Cache = new(StringComparer.OrdinalIgnoreCase);
+    private const int MaxSha256CacheEntries = 256;
+    private static readonly BoundedLruCache<(long Length, long LastWriteTicks, string Hash)> Sha256Cache = new(MaxSha256CacheEntries, StringComparer.OrdinalIgnoreCase);
 
     internal static readonly AlphaArkEngineDescriptor[] Descriptors =
     [
@@ -375,12 +380,12 @@ internal static class AlphaArkRuntime
         long length = info.Length;
         long ticks = info.LastWriteTimeUtc.Ticks;
 
-        if (Sha256Cache.TryGetValue(fullPath, out var cached) && cached.Length == length && cached.LastWriteTicks == ticks)
+        if (Sha256Cache.TryGet(fullPath, out var cached) && cached.Length == length && cached.LastWriteTicks == ticks)
             return cached.Hash;
 
         using var stream = File.OpenRead(fullPath);
         string hash = Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
-        Sha256Cache[fullPath] = (length, ticks, hash);
+        Sha256Cache.Set(fullPath, (length, ticks, hash));
         return hash;
     }
 }
