@@ -31,9 +31,8 @@ internal sealed record ClosureUpgradeCard(int Center, double Scale, int Level, R
             int tip = top + box.Height - Math.Max(2, (int)(2 * scale));
             if (!Enumerable.Range(box.Left + box.Width / 8, box.Width / 5).Any(x => Dark(x, tip))
                 || Dark(center, tip) || Dark(center, top + box.Height)) continue;
-            List<double> Strokes(double offset)
+            List<double> Strokes(int y)
             {
-                int y = top + (int)Math.Round(offset * box.Width);
                 var strokes = new List<double>();
                 int start = -1;
                 for (int x = box.Left; x <= box.Right; x++)
@@ -49,19 +48,44 @@ internal sealed record ClosureUpgradeCard(int Center, double Scale, int Level, R
                 }
                 return strokes;
             }
-            var upper = Strokes(.45);
-            var lower = Strokes(.62);
+            int upperY = top + (int)Math.Round(.45 * box.Width);
+            int lowerY = top + (int)Math.Round(.62 * box.Width);
+            var upper = Strokes(upperY);
+            var lower = Strokes(lowerY);
             if (upper.Count is < 1 or > 3 || upper.Count != lower.Count
                 || Math.Abs((upper[0] + upper[^1]) / 2 - center) > 4 * scale) continue;
-            var slopes = upper.Zip(lower, (a, b) => (b - a) / scale).Select(d =>
-                Math.Abs(d) <= 1.5 ? 'I' : d is >= 2 and <= 8 ? '/' : d is <= -2 and >= -8 ? '\\' : '?').ToArray();
-            int level = new string(slopes) switch { "I" => 1, "II" => 2, "III" => 3, "I/\\" => 4,
-                "/\\" => 5, "/\\I" => 6, _ => 0 };
+            int level = ClassifyRomanStrokes(upper, lower, lowerY - upperY);
             if (level == 0 || center < 34 * scale) continue;
             return new(center, scale, level,
                 new(center - (int)(34 * scale), top - (int)(68 * scale), (int)(68 * scale), (int)(52 * scale)),
                 new(center - (int)(63 * scale), top + (int)(111 * scale), (int)(126 * scale), (int)(45 * scale)));
         }
         return null;
+    }
+
+    // 共享双扫描行笔画斜率分类（dy 为两条扫描行像素间距；shear 为字形天然倾斜 dx/dy，乌萨斯斜体约为 -0.17）。
+    internal static int ClassifyRomanStrokes(IReadOnlyList<double> upper, IReadOnlyList<double> lower, double dy, double shear = 0)
+    {
+        if (dy <= 0 || upper.Count is < 1 or > 3 || upper.Count != lower.Count)
+            return 0;
+        Span<char> slopes = stackalloc char[upper.Count];
+        for (int i = 0; i < upper.Count; i++)
+        {
+            double slope = (lower[i] - upper[i]) / dy - shear;
+            slopes[i] = Math.Abs(slope) <= 0.15 ? 'I'
+                : slope is >= 0.18 and <= 0.80 ? '/'
+                : slope is <= -0.18 and >= -0.80 ? '\\'
+                : '?';
+        }
+        return slopes switch
+        {
+            "I" => 1,
+            "II" => 2,
+            "III" => 3,
+            "I/\\" => 4,
+            "/\\" => 5,
+            "/\\I" => 6,
+            _ => 0,
+        };
     }
 }

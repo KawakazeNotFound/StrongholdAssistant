@@ -258,14 +258,20 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             bool bottomLabel = label.Text is "升级" or "已满级";
             bool closureUpgrade = closure && bottomLabel;
             int levelWidth = closureUpgrade ? 48 : closure ? 74 : 96;
-            var levelText = await Read(center - (int)(levelWidth / 2 * scale),
-                (bottomLabel ? (int)(height - (closure ? 199 : 183) * scale) : label.Box.Y + label.Box.H + (closure ? 5 : 0)), (int)(levelWidth * scale), (int)((closure ? 48 : 58) * scale), true);
-            string text = string.Join("", levelText.Select(t => t.Text)).Trim().ToUpperInvariant();
-            level = ParseRomanLevel(text);
+            int levelTop = bottomLabel ? (int)(height - (closure ? 199 : 183) * scale) : label.Box.Y + label.Box.H + (closure ? 5 : 0);
+            var levelRect = new Rectangle(center - (int)(levelWidth / 2 * scale), levelTop, (int)(levelWidth * scale), (int)((closure ? 48 : 58) * scale));
+            if (!closure)
+                level = ReadLightRomanLevel(bitmap, levelRect, scale, theme == GameShopTheme.Ursus ? UrsusRomanShear : 0);
+            if (level is null)
+            {
+                var levelText = await Read(levelRect.X, levelRect.Y, levelRect.Width, levelRect.Height, true);
+                string text = string.Join("", levelText.Select(t => t.Text)).Trim().ToUpperInvariant();
+                level = ParseRomanLevel(text);
+            }
             if (level is null && !closure)
             {
-                int levelTop = bottomLabel ? (int)(height - 178 * scale) : label.Box.Y + label.Box.H + (int)(2 * scale);
-                var tightLevel = await Read(center - (int)(32 * scale), levelTop, (int)(64 * scale), (int)(52 * scale), true);
+                int tightTop = bottomLabel ? (int)(height - 178 * scale) : label.Box.Y + label.Box.H + (int)(2 * scale);
+                var tightLevel = await Read(center - (int)(32 * scale), tightTop, (int)(64 * scale), (int)(52 * scale), true);
                 string tightText = string.Join("", tightLevel.Select(t => t.Text)).Trim().ToUpperInvariant();
                 level = ParseRomanLevel(tightText);
             }
@@ -333,6 +339,198 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             }
             if (difference > count * 10) return false;
         }
+        return true;
+    }
+
+    // 乌萨斯/前线主题罗马数字为斜体（实测 I/II/IV 的竖笔 dx/dy ≈ -0.17），终端主题为直体（0）。
+    internal const double UrsusRomanShear = -0.17;
+
+    // 终端/乌萨斯为深底亮字；用局部背景/峰值自适应阈值加双扫描行笔画斜率分类，避免 OCR 把 II 误读成 川/H/T/I。
+    internal static int? ReadLightRomanLevel(Bitmap bitmap, Rectangle region, double scale, double shear = 0)
+    {
+        region = Rectangle.Intersect(region, new(0, 0, bitmap.Width, bitmap.Height));
+        int w = region.Width, h = region.Height;
+        if (w < 12 || h < 12 || scale <= 0)
+            return null;
+
+        var luma = new int[w * h];
+        var bits = bitmap.LockBits(region, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        try
+        {
+            var rowBytes = new byte[Math.Abs(bits.Stride)];
+            for (int y = 0; y < h; y++)
+            {
+                IntPtr rowPtr = IntPtr.Add(bits.Scan0, y * bits.Stride);
+                Marshal.Copy(rowPtr, rowBytes, 0, rowBytes.Length);
+                int dst = y * w;
+                for (int x = 0; x < w; x++)
+                {
+                    int i = x * 4;
+                    luma[dst + x] = (rowBytes[i] * 114 + rowBytes[i + 1] * 587 + rowBytes[i + 2] * 299) / 1000;
+                }
+            }
+        }
+        finally
+        {
+            bitmap.UnlockBits(bits);
+        }
+
+        int inset = Math.Min(w / 6, Math.Max(2, (int)Math.Round(6 * scale)));
+        int ix0 = w - 2 * inset >= 8 ? inset : 0;
+        int ix1 = w - ix0;
+        if (!TryComputeMidThreshold(luma, w, ix0, 0, ix1, h, 25, 98, out int thr))
+            return null;
+
+        var verticalBorder = new bool[w];
+        var tallCol = new bool[w];
+        int tallThreshold = (int)Math.Ceiling(h * 0.75);
+        for (int x = 0; x < w; x++)
+        {
+            int count = 0;
+            for (int y = 0; y < h; y++)
+                if (luma[y * w + x] >= thr) count++;
+            tallCol[x] = count >= tallThreshold;
+        }
+        // 只过滤全高细框线：像素不仅需贯穿 >= 75% 高度，且在 >= 75% 高度上的水平连续宽度也须 <= 4*scale，避免误伤斜体 I 的中心脊柱。
+        int maxBorderWidth = Math.Max(2, (int)Math.Round(4 * scale));
+        for (int x = 0; x < w; x++)
+        {
+            if (!tallCol[x]) continue;
+            int thinRows = 0;
+            for (int y = 0; y < h; y++)
+            {
+                int offset = y * w;
+                if (luma[offset + x] < thr) continue;
+                int left = x, right = x;
+                while (left > 0 && luma[offset + left - 1] >= thr) left--;
+                while (right + 1 < w && luma[offset + right + 1] >= thr) right++;
+                if (right - left + 1 <= maxBorderWidth) thinRows++;
+            }
+            if (thinRows >= tallThreshold) verticalBorder[x] = true;
+        }
+
+        var horizontalBorder = new bool[h];
+        int wideRowThreshold = (int)Math.Ceiling(w * 0.65);
+        var rowCounts = new int[h];
+        for (int y = 0; y < h; y++)
+        {
+            int rowSum = 0, cleanSum = 0;
+            int offset = y * w;
+            for (int x = 0; x < w; x++)
+            {
+                if (luma[offset + x] < thr) continue;
+                rowSum++;
+                if (!verticalBorder[x]) cleanSum++;
+            }
+            if (rowSum >= wideRowThreshold) horizontalBorder[y] = true;
+            else rowCounts[y] = cleanSum;
+        }
+
+        int minRowFg = Math.Max(2, (int)Math.Round(3 * scale));
+        int bestTop = -1, bestBottom = -1, bandStart = -1;
+        for (int y = 0; y <= h; y++)
+        {
+            bool active = y < h && !horizontalBorder[y] && rowCounts[y] >= minRowFg;
+            if (active) { if (bandStart < 0) bandStart = y; }
+            else if (bandStart >= 0)
+            {
+                if (y - 1 - bandStart > bestBottom - bestTop)
+                {
+                    bestTop = bandStart;
+                    bestBottom = y - 1;
+                }
+                bandStart = -1;
+            }
+        }
+        int bandHeight = bestBottom - bestTop + 1;
+        if (bestTop < 0 || bandHeight < Math.Max(10, 22 * scale))
+            return null;
+
+        int minColFg = Math.Max(2, (int)Math.Ceiling(bandHeight * 0.2));
+        int glyphLeft = -1, glyphRight = -1;
+        for (int x = 0; x < w; x++)
+        {
+            if (verticalBorder[x]) continue;
+            int count = 0;
+            for (int y = bestTop; y <= bestBottom; y++)
+                if (luma[y * w + x] >= thr) count++;
+            if (count < minColFg) continue;
+            if (glyphLeft < 0) glyphLeft = x;
+            glyphRight = x;
+        }
+        if (glyphLeft < 0 || Math.Abs((glyphLeft + glyphRight) / 2.0 - w / 2.0) > 22 * scale)
+            return null;
+
+        int pad = Math.Max(3, (int)Math.Round(6 * scale));
+        int rx0 = Math.Max(0, glyphLeft - pad);
+        int rx1 = Math.Min(w, glyphRight + pad + 1);
+        if (!TryComputeMidThreshold(luma, w, rx0, bestTop, rx1, bestBottom + 1, 20, 96, out int refinedThr))
+            return null;
+
+        List<double>? ReadStrokes(int y)
+        {
+            var strokes = new List<double>();
+            double minWidth = Math.Max(2.0, 3.0 * scale);
+            double maxWidth = 28.0 * scale;
+            int offset = y * w;
+            int start = -1;
+            for (int x = 0; x <= w; x++)
+            {
+                bool active = x < w && !verticalBorder[x] && luma[offset + x] >= refinedThr;
+                if (active) { if (start < 0) start = x; continue; }
+                if (start < 0) continue;
+                int runWidth = x - start;
+                if (runWidth >= minWidth)
+                {
+                    if (runWidth > maxWidth) return null;
+                    bool touchesEdge = start == 0 || x == w;
+                    if (!touchesEdge || runWidth >= 5 * scale)
+                        strokes.Add((start + x - 1) / 2.0);
+                }
+                start = -1;
+            }
+            return strokes;
+        }
+
+        int upperY = bestTop + (int)Math.Round(0.22 * (bestBottom - bestTop));
+        int lowerY = bestTop + (int)Math.Round(0.58 * (bestBottom - bestTop));
+        var upper = ReadStrokes(upperY);
+        var lower = ReadStrokes(lowerY);
+        if (upper is null || lower is null)
+            return null;
+
+        int classified = ClosureUpgradeCard.ClassifyRomanStrokes(upper, lower, lowerY - upperY, shear);
+        return classified == 0 ? null : classified;
+    }
+
+    private static bool TryComputeMidThreshold(int[] luma, int stride, int x0, int y0, int x1, int y1,
+        int lowPercentile, int highPercentile, out int threshold)
+    {
+        Span<int> histogram = stackalloc int[256];
+        int total = 0;
+        for (int y = y0; y < y1; y++)
+        {
+            int offset = y * stride;
+            for (int x = x0; x < x1; x++)
+            {
+                histogram[Math.Clamp(luma[offset + x], 0, 255)]++;
+                total++;
+            }
+        }
+        threshold = 0;
+        if (total == 0) return false;
+        int lowTarget = Math.Max(1, (int)Math.Ceiling(total * lowPercentile / 100.0));
+        int highTarget = Math.Max(1, (int)Math.Ceiling(total * highPercentile / 100.0));
+        int cumulative = 0, low = 0, high = 0;
+        bool gotLow = false;
+        for (int v = 0; v < 256; v++)
+        {
+            cumulative += histogram[v];
+            if (!gotLow && cumulative >= lowTarget) { low = v; gotLow = true; }
+            if (cumulative >= highTarget) { high = v; break; }
+        }
+        if (high - low < 40) return false;
+        threshold = (low + high) / 2;
         return true;
     }
 
