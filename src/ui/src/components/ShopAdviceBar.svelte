@@ -1,8 +1,26 @@
 <script lang="ts">
+  import { fly, fade } from 'svelte/transition'
+  import { cubicOut } from 'svelte/easing'
   import { app } from '../lib/state.svelte'
   import { field } from '../lib/field.svelte'
+  import { control } from '../lib/control.svelte'
   import type { ShopBuyIntent, ShopPlacementPhase } from '../lib/api'
   import Icon from './Icon.svelte'
+
+  const COLLAPSED_LS = 'sa_advice.collapsed'
+  let collapsed = $state((() => {
+    try {
+      return localStorage.getItem(COLLAPSED_LS) === 'true'
+    } catch {
+      return false
+    }
+  })())
+  $effect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_LS, String(collapsed))
+    } catch {}
+  })
+  const controlBarVisible = $derived(!!control.job && control.dismissed !== control.job.id)
 
   // 商店建议（设置「商店建议」打开才有）：支持 garrison-sp3（单人规程）与 AlphaArk（全模式）。
   const a = $derived(app.settings.shopAdvice ? app.shopAdvice : null)
@@ -128,46 +146,72 @@
       badge: ENGINE_BADGES[ad.engine],
     }
   })
+  const showAdapt = $derived(Boolean(adaptTop && !act && !hasHardError))
+  const showAdvice = $derived(!controlBarVisible && (showAdapt || Boolean(a && (act || reason))))
 </script>
 
-{#if adaptTop && !act && !hasHardError}
-  <div class="advice" title={`选项推荐来自 ${adaptTop.badge} 推理引擎，仅供参考`}>
+{#snippet toggleBtn()}
+  <button
+    type="button"
+    class="toggle"
+    aria-expanded={!collapsed}
+    aria-label={collapsed ? '展开商店建议' : '收起商店建议'}
+    title={collapsed ? '展开商店建议' : '收起商店建议'}
+    onclick={() => (collapsed = !collapsed)}
+  >
+    <Icon name={collapsed ? 'arrowUp' : 'arrowDown'} size={13} />
+  </button>
+{/snippet}
+
+{#if showAdvice}
+  <div
+    class="advice"
+    class:off={!showAdapt && !act}
+    class:collapsed
+    title={showAdapt && adaptTop ? `选项推荐来自 ${adaptTop.badge} 推理引擎，仅供参考` : tooltip}
+    in:fly={{ y: 12, duration: 180, easing: cubicOut }}
+    out:fade={{ duration: 120 }}
+  >
     <div class="main">
-      <Icon name="magic" size={13} />
-      <span class="k">{adaptTop.family}</span>
-      <b>{adaptTop.pos} · {adaptTop.name}</b>
-      <span class="tag">{adaptTop.badge}</span>
-      {#if adaptTop.share !== null}<span class="p">推荐度 {adaptTop.share}%</span>{/if}
-    </div>
-  </div>
-{:else if a && (act || reason)}
-  <div class="advice" class:off={!act} title={tooltip}>
-    <div class="main">
-      <Icon name={act ? 'magic' : 'warn'} size={13} />
-      {#if act}
-        <span class="k">建议</span>
+      {#if showAdapt && adaptTop}
+        <Icon name="magic" size={13} />
+        {#if !collapsed}<span class="k">{adaptTop.family}</span>{/if}
+        <b>{adaptTop.pos} · {adaptTop.name}</b>
+        {#if !collapsed}<span class="tag">{adaptTop.badge}</span>{/if}
+        <span class="tail">
+          {#if adaptTop.share !== null}<span class="p">推荐度 {adaptTop.share}%</span>{/if}
+          {@render toggleBtn()}
+        </span>
+      {:else if act}
+        <Icon name="magic" size={13} />
+        {#if !collapsed}<span class="k">建议</span>{/if}
         <b>{label}</b>
-        {#if intentDetail}<span class="intent {intentTone}">{intentDetail}</span>{/if}
-        {#if placementPhaseLabel}<span class="phase" class:final={placementPhase === 'final'}>{placementPhaseLabel}</span>{/if}
-        {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale && (a?.placementPhase === 'midshop' || a?.placementPhase === 'final')}<span class="board-hint">站位已标在下方棋盘</span>{/if}
-        {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
-        {#if valueText !== null || share !== null}
-          <span class="stats">
-            {#if valueText !== null}<span class="v" title="AlphaArk 价值网络局势估分（仅供参考，数值越高局势越优）">{valueText}</span>{/if}
-            {#if share !== null}<span class="p">把握 {share}%</span>{/if}
-          </span>
+        {#if !collapsed}
+          {#if intentDetail}<span class="intent {intentTone}">{intentDetail}</span>{/if}
+          {#if placementPhaseLabel}<span class="phase" class:final={placementPhase === 'final'}>{placementPhaseLabel}</span>{/if}
+          {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale && (a?.placementPhase === 'midshop' || a?.placementPhase === 'final')}<span class="board-hint">站位已标在下方棋盘</span>{/if}
+          {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
         {/if}
+        <span class="tail">
+          {#if !collapsed && valueText !== null}<span class="v" title="AlphaArk 价值网络局势估分（仅供参考，数值越高局势越优）">{valueText}</span>{/if}
+          {#if share !== null}<span class="p">把握 {share}%</span>{/if}
+          {@render toggleBtn()}
+        </span>
       {:else}
+        <Icon name="warn" size={13} />
         <span class="r">商店建议：{reason}</span>
-        {#if engineBadge}<span class="tag off">{engineBadge}</span>{/if}
+        <span class="tail">
+          {#if !collapsed && engineBadge}<span class="tag">{engineBadge}</span>{/if}
+          {@render toggleBtn()}
+        </span>
       {/if}
     </div>
-    {#if planSteps.length > 0}
+    {#if !showAdapt && !collapsed && planSteps.length > 0}
       <div class="plan-steps">
         <span class="plan-k">后续：</span>{planSteps.map((s) => s.label).join(' → ')}
       </div>
     {/if}
-    {#if alts.length > 0}
+    {#if !showAdapt && !collapsed && alts.length > 0}
       <div class="alts">
         {#each alts as c, i (`${i}:${c.kind}:${c.label}`)}
           <span class="alt">{c.label} {Math.round(c.share * 100)}%</span>
@@ -179,18 +223,31 @@
 
 <style>
   .advice {
-    flex: none;
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    /* 高于 main 层叠上下文，低于所有抽屉/弹窗（SettingsSheet 10+、DetailSheet 30+）和 ControlBar（40） */
+    z-index: 8;
     display: flex;
     flex-direction: column;
-    gap: 3px;
-    margin: 6px 10px 0;
-    padding: 6px 10px;
-    border: 1px solid var(--mint);
+    gap: 4px;
+    padding: 8px 10px;
     border-radius: 4px;
-    background: var(--bg-1);
+    background:
+      var(--noise),
+      linear-gradient(180deg, var(--pop-top), var(--pop-bottom));
+    box-shadow:
+      inset 0 0 0 1px var(--line-strong),
+      inset 0 2px 0 var(--mint),
+      0 8px 24px rgb(var(--shade-rgb) / 0.55);
     color: var(--fg-1);
     font-size: 12px;
     line-height: 1.4;
+    transition: right var(--t-mid) var(--ease-out);
+  }
+  .advice.collapsed {
+    padding: 5px 10px;
   }
   .main {
     display: flex;
@@ -199,12 +256,19 @@
     gap: 3px 6px;
     min-width: 0;
   }
+  .advice.collapsed .main {
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
   .advice :global(svg) {
     flex: none;
     color: var(--mint);
   }
   .advice.off {
-    border-color: var(--line);
+    box-shadow:
+      inset 0 0 0 1px var(--line-strong),
+      inset 0 2px 0 var(--line-strong),
+      0 8px 24px rgb(var(--shade-rgb) / 0.45);
     color: var(--fg-3);
   }
   .advice.off :global(svg) {
@@ -220,6 +284,13 @@
     min-width: 0;
     word-break: break-word;
   }
+  .advice.collapsed b,
+  .advice.collapsed .r {
+    flex: 0 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .tag {
     flex: none;
     padding: 0 5px;
@@ -228,9 +299,6 @@
     color: var(--fg-3);
     font-size: 10px;
     line-height: 1.5;
-  }
-  .tag.off {
-    margin-left: auto;
   }
   .board-hint {
     flex: none;
@@ -285,13 +353,30 @@
     border-color: rgb(var(--gold-rgb) / 0.45);
     background: rgb(var(--gold-rgb) / 0.1);
   }
-  .stats {
+  .tail {
     flex: none;
     margin-left: auto;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     font-variant-numeric: tabular-nums;
+  }
+  .toggle {
+    flex: none;
+    display: inline-grid;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border-radius: 3px;
+    color: var(--fg-3);
+  }
+  .toggle:hover {
+    color: var(--fg-1);
+    background: var(--bg-3);
+  }
+  .toggle :global(svg) {
+    color: currentColor;
   }
   .v {
     color: var(--fg-2);

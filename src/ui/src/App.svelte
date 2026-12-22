@@ -177,19 +177,8 @@
 
 {#snippet body()}
   {#if !app.workbench}<UpdateBar />{/if}
-  {#if app.tab === 'match'}
-    <svelte:boundary onerror={(e) => reportUiError('商店建议栏出错', e)}>
-      <ShopAdviceBar />
-      {#snippet failed(error, reset)}
-        <div class="crash advice-crash">
-          <span><b>商店建议栏出错了</b>：{error instanceof Error ? error.message : String(error)}</span>
-          <button onclick={reset}>重试</button>
-        </div>
-      {/snippet}
-    </svelte:boundary>
-  {/if}
   <div class="content" class:wb={app.workbench} class:lineup={app.tab === 'lineup'} class:docked={app.workbench && (!!app.detail || !!plaza.viewing || app.tab === 'codex')}>
-    <main bind:this={scroller}>
+    <main bind:this={scroller} class:has-advice={app.tab === 'match' && app.settings.shopAdvice}>
       {#key app.tab}
         <!-- 历史页在工作台里左右两栏各自滚动，需要撑满滚动区的高度 -->
         <div class:fill={app.tab === 'history' || (app.workbench && app.tab === 'lineup')} in:fly={{ x: 28 * dir, duration: 240, easing: cubicOut }}>
@@ -216,6 +205,17 @@
         </div>
       {/key}
     </main>
+    {#if app.tab === 'match'}
+      <svelte:boundary onerror={(e) => reportUiError('商店建议栏出错', e)}>
+        <ShopAdviceBar />
+        {#snippet failed(error, reset)}
+          <div class="crash advice-crash">
+            <span><b>商店建议栏出错了</b>：{error instanceof Error ? error.message : String(error)}</span>
+            <button onclick={reset}>重试</button>
+          </div>
+        {/snippet}
+      </svelte:boundary>
+    {/if}
     <ControlBar />
     <TipSheet />
     <DetailSheet />
@@ -389,13 +389,27 @@
     box-shadow: inset 0 0 0 1px var(--fg-4);
   }
   .crash.advice-crash {
-    flex: none;
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 8px;
+    /* 高于 main 层叠上下文，低于所有抽屉/弹窗（SettingsSheet 10+、DetailSheet 30+）和 ControlBar（40） */
+    z-index: 8;
     flex-direction: row;
     align-items: center;
     justify-content: space-between;
-    margin: 6px 10px 0;
+    margin: 0;
     padding: 6px 10px;
+    border-radius: 4px;
     font-size: var(--fs-sm);
+    background:
+      var(--noise),
+      linear-gradient(180deg, var(--pop-top), var(--pop-bottom));
+    box-shadow:
+      inset 0 0 0 1px var(--line-strong),
+      inset 0 2px 0 var(--red),
+      0 8px 24px rgb(var(--shade-rgb) / 0.55);
+    transition: right var(--t-mid) var(--ease-out);
   }
   .crash.advice-crash b {
     font-size: var(--fs-sm);
@@ -413,6 +427,9 @@
     /* 页面按自己的可用宽度换多栏（容器查询），侧栏和工作台用同一套页面 */
     container-type: inline-size;
     transition: margin-right var(--t-mid) var(--ease-out);
+  }
+  main.has-advice > div {
+    padding-bottom: 100px;
   }
 
   /* 工作台 */
@@ -490,6 +507,10 @@
   }
   .content.docked main {
     margin-right: var(--wb-panel-w);
+  }
+  .content.docked > :global(.advice),
+  .content.docked > :global(.crash.advice-crash) {
+    right: calc(var(--wb-panel-w) + 8px);
   }
   /* 阵容页放不下三栏时（「我的阵容」300 + 中间至少 360 + 面板 440），广场帖子、详情不再挤中间那栏，
      改成和编辑器一样盖住中间、露出左边「我的阵容」；关掉面板回到广场（用户 2026-11-15：中间被压成一条） */
