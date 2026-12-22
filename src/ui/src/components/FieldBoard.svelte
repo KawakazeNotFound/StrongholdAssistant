@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte'
   import { control, MODES } from '../lib/control.svelte'
   import { slide } from 'svelte/transition'
   import { opMatches } from '../lib/opsearch'
@@ -6,7 +7,7 @@
   import { app } from '../lib/state.svelte'
   import { field, cellKey, sameCell, placeable, terrainOf } from '../lib/field.svelte'
   import { asset, ROMAN } from '../lib/assets'
-  import { api, type FieldCell, type FieldUnit, type PlacementGoal, type PlacementMove } from '../lib/api'
+  import { api, type FieldCell, type FieldUnit, type PlacementGoal, type PlacementMove, type PlacementPlan } from '../lib/api'
   import SectionHeader from './SectionHeader.svelte'
   import Icon from './Icon.svelte'
 
@@ -137,26 +138,119 @@
           ? `AlphaArk 参考站位（先完成上方商店决策）`
           : `AlphaArk 推荐站位${moveN ? ` · 挪 ${moveN} 人` : ' · 已就位'}`,
   )
-  const isPreviewing = $derived(previewPlan && !!field.plan && !field.planStale && moveN > 0 && !field.sandbox)
-  const showGhosts = $derived(showPlan && !isPreviewing && !isAlphaPreview)
-  const isPlanMoved = (u: FieldUnit, at: FieldCell) =>
-    !!field.plan?.moves.some((m) => sameCell(m.from, u) && sameCell(m.to, at) && !sameCell(m.from, m.to))
-  const isPlanSrc = (u: FieldUnit) =>
-    showGhosts && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
-  const displayLayout = $derived.by(() => {
-    if (!isPreviewing || !field.plan || field.planStale) return field.layout
-    const targets = new Map<string, FieldCell>()
-    for (const m of field.plan.moves) targets.set(cellKey(m.from), m.to)
-    return field.layout.map((x) => {
-      const target = targets.get(cellKey(x.unit))
-      return target ? { unit: x.unit, at: target } : x
+  type Facing = NonNullable<PlacementMove['facing']>
+  interface FinalPreviewUnit {
+    operator: string
+    to: FieldCell
+    fromZone: 'board' | 'bench'
+    facing: Facing | null
+    tier: number
+    elite: boolean
+    moved: boolean
+  }
+  interface LockedFinalPlan {
+    round: number | null
+    goal: PlacementPlan['goal']
+    computedAt: string
+    units: FinalPreviewUnit[]
+  }
+
+  function buildFinalUnits(plan: PlacementPlan, liveUnits: FieldUnit[]): FinalPreviewUnit[] {
+    const deduped = new Map<string, FinalPreviewUnit>()
+    for (const m of plan.moves) {
+      const liveMatch = liveUnits.find((u) => sameCell(u, m.from)) ?? liveUnits.find((u) => u.operator === m.operator)
+      const catalogTier = app.catalog.operators.find((o) => o.name === m.operator)?.tier ?? 1
+      const entry: FinalPreviewUnit = {
+        operator: m.operator,
+        to: { zone: m.to.zone, col: m.to.col, row: m.to.row },
+        fromZone: m.from.zone,
+        facing: m.facing,
+        tier: liveMatch?.tier ?? catalogTier,
+        elite: liveMatch?.elite ?? false,
+        moved: !sameCell(m.from, m.to),
+      }
+      const key = cellKey(m.to)
+      const prev = deduped.get(key)
+      // 按目标格去重；若同格冲突优先保留实际挪入或带朝向的条目，消灭叠子
+      if (!prev || (!prev.moved && entry.moved) || (prev.moved === entry.moved && !prev.facing && !!entry.facing)) {
+        deduped.set(key, entry)
+      }
+    }
+    return [...deduped.values()]
+  }
+
+  let lockedFinal = $state<LockedFinalPlan | null>(null)
+  let invalidatedPlanAt: string | null = null
+  $effect(() => {
+    const liveState = field.state
+    const plan = field.plan
+    const stale = field.planStale
+    const alpha = isAlphaArk
+    const phase = alphaPhase
+    const shopReadyPreview = app.settings.shopAdvice && app.shopAdvice?.status === 'ready' && phase === 'preview'
+
+    untrack(() => {
+      let current = lockedFinal
+      if (!liveState) {
+        if (current) {
+          invalidatedPlanAt = current.computedAt
+          lockedFinal = null
+        }
+        return
+      }
+      const liveRound = liveState.round ?? null
+      const roundChanged = current !== null && current.round !== null && liveRound !== null && liveRound !== current.round
+      const goalChanged = current !== null && !!plan && current.goal !== plan.goal
+
+      if (current && (roundChanged || shopReadyPreview || goalChanged)) {
+        if (roundChanged || shopReadyPreview) invalidatedPlanAt = current.computedAt
+        current = null
+        lockedFinal = null
+      }
+      if (shopReadyPreview || !plan || plan.moves.length === 0) return
+
+      const confirmedFinal = alpha ? phase === 'final' : !stale
+      if (!confirmedFinal) return
+      if (invalidatedPlanAt !== null && plan.computedAt === invalidatedPlanAt) return
+
+      if (current === null || current.computedAt !== plan.computedAt || (liveRound !== null && current.round !== liveRound)) {
+        invalidatedPlanAt = null
+        lockedFinal = {
+          round: liveRound,
+          goal: plan.goal,
+          computedAt: plan.computedAt,
+          units: buildFinalUnits(plan, liveState.units),
+        }
+      }
     })
   })
+
+  const finalViewActive = $derived(previewPlan && !!lockedFinal && !field.sandbox)
+  const finalUnitMap = $derived.by(() => {
+    const m = new Map<string, FinalPreviewUnit>()
+    if (lockedFinal) {
+      for (const u of lockedFinal.units) m.set(cellKey(u.to), u)
+    }
+    return m
+  })
+  const finalUnitAt = (c: FieldCell) => finalUnitMap.get(cellKey(c))
+  const isFinalInPlace = (u: FinalPreviewUnit) =>
+    !!st?.units.some((live) => sameCell(live, u.to) && live.operator === u.operator)
+  const finalStatus = $derived.by(() => {
+    if (!lockedFinal) return { placed: 0, total: 0 }
+    let placedCount = 0
+    for (const u of lockedFinal.units) {
+      if (isFinalInPlace(u)) placedCount++
+    }
+    return { placed: placedCount, total: lockedFinal.units.length }
+  })
+
+  const showGhosts = $derived(showPlan && !previewPlan && !isAlphaPreview)
+  const isPlanSrc = (u: FieldUnit) =>
+    showGhosts && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
   const cellEntries = (c: FieldCell) => {
-    const matches = displayLayout.filter((x) => sameCell(x.at, c))
-    if (matches.length <= 1) return { primary: matches[0], extras: [] as typeof displayLayout }
-    const primary = matches.find((x) => isPlanMoved(x.unit, x.at)) ?? matches[0]
-    return { primary, extras: matches.filter((x) => x !== primary) }
+    const matches = field.layout.filter((x) => sameCell(x.at, c))
+    return matches.length <= 1 ? { primary: matches[0], extras: [] as typeof field.layout } : { primary: matches[0], extras: matches.slice(1) }
   }
   const unitName = (u: FieldUnit) => u.operator ?? '不知道是谁'
   // 召唤物（任务 291，如鸟笼）：不是干员，画成淡色的圆，写名字第一个字；推演拖人时那格照样当有东西
@@ -170,7 +264,7 @@
   )
   /** 已经站在推荐格上的人的朝向（显示小箭头） */
   const facingOf = (u: FieldUnit, at: FieldCell) =>
-    showGhosts || isPreviewing ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
+    showGhosts ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
   // 推荐目标（Settings.placementGoal）：改了宿主重算；旧宿主没有这一项时按平衡
   const GOALS = [
     { id: 'leak', label: '漏怪最少', tip: '尽量一只不漏，不管叠层' },
@@ -337,65 +431,94 @@
     {#if u.operator}<img src={asset.operator(u.operator)} alt="" draggable="false" />{/if}
     <i class="tier">{ROMAN[u.tier]}</i>
     {#if u.status === 'pending' || u.status === 'unknown'}<b class="q">?</b>{/if}
-    {#if u.status === 'auto'}<em class="auto">自动</em>{/if}
   </span>
 {/snippet}
 
 {#snippet slotBody(c: FieldCell)}
-  {@const { primary: x, extras } = cellEntries(c)}
-  {@const stackNames = x && extras.length ? [x, ...extras].map((e) => unitName(e.unit)).join('、') : ''}
-  {@const s = !x ? summonAt(c) : undefined}
-  {@const g = !s ? ghostAt(c) : undefined}
-  {#if s}
-    <span class="summon" title="召唤物：{s.name}{s.owner ? `（${s.owner} 的）` : ''}。不是干员，站位推荐不会往这格放人">
-      <b>{[...s.name][0]}</b>
-    </span>
-  {:else if x}
-    <button
-      class="unit"
-      class:moved={!sameCell(x.at, x.unit) && !isPreviewing}
-      class:plan-preview={isPreviewing && isPlanMoved(x.unit, x.at)}
-      class:plan-src={!isPreviewing && isPlanSrc(x.unit)}
-      class:has-stack={extras.length > 0}
-      class:sel={sel === cellKey(x.unit)}
-      class:dragging={drag?.moved && drag.unit === x.unit}
-      onpointerdown={(e) => down(e, x.unit)}
-      onpointermove={moveP}
-      onpointerup={up}
-      onpointercancel={() => (drag = null)}
-      title="{unitName(x.unit)} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{extras.length ? ` · 同格冲突（+${extras.length}）：${stackNames}` : ''}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
-    >
-      {@render unitFace(x.unit)}
-      {#if x.at.zone === 'board' && facingOf(x.unit, x.at)}<i class="dir {facingOf(x.unit, x.at)}"></i>{/if}
-      {#if g}
-        <span class="swap-plan" title="推荐改放：{g.operator}{g.facing ? `（朝${FACE[g.facing]}）` : ''}">
-          <img src={asset.operator(g.operator)} alt="" draggable="false" />
-          {#if g.facing}<i class="dir {g.facing}"></i>{/if}
+  {#if finalViewActive}
+    {@const fu = finalUnitAt(c)}
+    {#if fu}
+      {@const ok = isFinalInPlace(fu)}
+      <div
+        class="final-unit"
+        class:in-place={ok}
+        class:pending-place={!ok}
+        class:from-bench={!ok && fu.fromZone === 'bench' && fu.to.zone === 'board'}
+        class:elite={fu.elite}
+        style:--c="var(--tier-{fu.tier})"
+        title="{fu.operator} · {ROMAN[fu.tier]} 阶{fu.elite ? ' · 精锐' : ''}{fu.to.zone === 'board' && fu.facing ? ` · 朝${FACE[fu.facing]}` : ''} · {ok ? '已摆好' : fu.fromZone === 'bench' && fu.to.zone === 'board' ? '待从整备区上场' : '待摆到位'}"
+      >
+        <span class="final-face">
+          <img src={asset.operator(fu.operator)} alt={fu.operator} draggable="false" />
+          <i class="tier">{ROMAN[fu.tier]}</i>
+          <em class="fname">{fu.operator}</em>
+        </span>
+        {#if fu.to.zone === 'board' && fu.facing}<i class="dir final-dir {fu.facing}"></i>{/if}
+        {#if ok}<b class="ok-badge" aria-label="已摆好">✓</b>{/if}
+      </div>
+    {:else}
+      {@const fs = summonAt(c)}
+      {#if fs}
+        <span class="summon" title="召唤物：{fs.name}{fs.owner ? `（${fs.owner} 的）` : ''}。不是干员，站位推荐不会往这格放人">
+          <b>{[...fs.name][0]}</b>
         </span>
       {/if}
-      {#if extras.length}
-        <em class="stack-badge" title="同格叠子（共 {extras.length + 1} 名）：{stackNames}">+{extras.length}</em>
-      {/if}
-    </button>
-  {:else if c.zone === 'bench' || placeable(b, c)}
-    <button
-      class="add"
-      class:has-plan={!!g}
-      class:sel={!!addCell && sameCell(addCell, c)}
-      onclick={() => addAt(c)}
-      title="{g ? `推荐：${g.operator}${g.facing ? `，朝${FACE[g.facing]}` : ''}（${g.fromZone === 'bench' ? '从整备区上场' : '从棋盘挪入'}）。` : ''}这格有人但没认出来？点一下加上"
-    >
-      {#if g}
-        <span class="plan" class:from-bench={g.fromZone === 'bench'}>
-          <img src={asset.operator(g.operator)} alt="" draggable="false" />
-          {#if g.fromZone === 'bench'}<b class="pfrom">上</b>{/if}
-          <em class="ptag">{g.operator}</em>
-          {#if g.facing}<i class="dir {g.facing}"></i>{/if}
-        </span>
-      {:else}
-        <Icon name="add" size={12} />
-      {/if}
-    </button>
+    {/if}
+  {:else}
+    {@const { primary: x, extras } = cellEntries(c)}
+    {@const stackNames = x && extras.length ? [x, ...extras].map((e) => unitName(e.unit)).join('、') : ''}
+    {@const s = !x ? summonAt(c) : undefined}
+    {@const g = !s ? ghostAt(c) : undefined}
+    {#if s}
+      <span class="summon" title="召唤物：{s.name}{s.owner ? `（${s.owner} 的）` : ''}。不是干员，站位推荐不会往这格放人">
+        <b>{[...s.name][0]}</b>
+      </span>
+    {:else if x}
+      <button
+        class="unit"
+        class:moved={!sameCell(x.at, x.unit)}
+        class:plan-src={isPlanSrc(x.unit)}
+        class:has-stack={extras.length > 0}
+        class:sel={sel === cellKey(x.unit)}
+        class:dragging={drag?.moved && drag.unit === x.unit}
+        onpointerdown={(e) => down(e, x.unit)}
+        onpointermove={moveP}
+        onpointerup={up}
+        onpointercancel={() => (drag = null)}
+        title="{unitName(x.unit)} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{extras.length ? ` · 同格冲突（+${extras.length}）：${stackNames}` : ''}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
+      >
+        {@render unitFace(x.unit)}
+        {#if x.at.zone === 'board' && facingOf(x.unit, x.at)}<i class="dir {facingOf(x.unit, x.at)}"></i>{/if}
+        {#if g}
+          <span class="swap-plan" title="推荐改放：{g.operator}{g.facing ? `（朝${FACE[g.facing]}）` : ''}">
+            <img src={asset.operator(g.operator)} alt="" draggable="false" />
+            {#if g.facing}<i class="dir {g.facing}"></i>{/if}
+          </span>
+        {/if}
+        {#if extras.length}
+          <em class="stack-badge" title="同格叠子（共 {extras.length + 1} 名）：{stackNames}">+{extras.length}</em>
+        {/if}
+      </button>
+    {:else if c.zone === 'bench' || placeable(b, c)}
+      <button
+        class="add"
+        class:has-plan={!!g}
+        class:sel={!!addCell && sameCell(addCell, c)}
+        onclick={() => addAt(c)}
+        title="{g ? `推荐：${g.operator}${g.facing ? `，朝${FACE[g.facing]}` : ''}（${g.fromZone === 'bench' ? '从整备区上场' : '从棋盘挪入'}）。` : ''}这格有人但没认出来？点一下加上"
+      >
+        {#if g}
+          <span class="plan" class:from-bench={g.fromZone === 'bench'}>
+            <img src={asset.operator(g.operator)} alt="" draggable="false" />
+            {#if g.fromZone === 'bench'}<b class="pfrom">上</b>{/if}
+            <em class="ptag">{g.operator}</em>
+            {#if g.facing}<i class="dir {g.facing}"></i>{/if}
+          </span>
+        {:else}
+          <Icon name="add" size={12} />
+        {/if}
+      </button>
+    {/if}
   {/if}
 {/snippet}
 
@@ -410,8 +533,13 @@
         onclick={() => field.recognize()}
         title={auto ? `现在认一次场上，重算推荐${keyTip}` : `点一下认一次场上，算一次推荐${keyTip}`}
       ><Icon name="scan" size={13} />{busy ? '识别中' : '识别'}</button>
-      {#if field.plan && moveN > 0}
-        <button class="chip" class:on={previewPlan} onclick={() => (previewPlan = !previewPlan)} title="直接在小棋盘上预览摆好后的推荐站位（不改游戏）"><i></i>摆好预览</button>
+      {#if lockedFinal || field.plan || previewPlan}
+        <button
+          class="chip"
+          class:on={previewPlan}
+          onclick={() => (previewPlan = !previewPlan)}
+          title={lockedFinal ? '切换查看锁定的终局阵型与当前实盘（不改游戏）' : '打开后，模型给出终局决定时会自动锁定预览摆好后的阵型（不改游戏）'}
+        ><i></i>摆好预览</button>
       {/if}
       {#if b}
         <button class="chip" class:on={showRoutes} onclick={() => (showRoutes = !showRoutes)} title="在小棋盘上画本回合敌人路线（和游戏里的路线覆盖分开）"><i></i>路线</button>
@@ -458,7 +586,7 @@
               <span style:grid-area="1 / {flip ? 1 : 10} / 2 / span 8">队友</span>
             </div>
           {/if}
-          <div class="board" style:grid-template-columns="repeat({nCols}, var(--cell))">
+          <div class="board" class:final-mode={finalViewActive} style:grid-template-columns="repeat({nCols}, var(--cell))">
             {#each ROWS as row (row)}
               {#each { length: nCols } as _, d (d)}
                 {@const col = colOf(d)}
@@ -604,8 +732,12 @@
         {/if}
         <!-- 推演、推荐 -->
         <div class="foot">
-          {#if isPreviewing}
-            <span class="sbx preview-note"><i></i>预览推荐摆法 · 点击「摆好预览」切回当前站位</span>
+          {#if finalViewActive}
+            <span class="sbx preview-note"><i></i>终局阵型已锁定 · 已就位 {finalStatus.placed} / {finalStatus.total} 人（摆位期间不再跳动）</span>
+            <button class="act" onclick={() => (previewPlan = false)}>看实盘</button>
+          {:else if previewPlan && !field.sandbox}
+            <span class="sbx preview-note waiting"><i></i>摆好预览已开 · 等待模型给出终局决定后自动锁定</span>
+            <button class="act" onclick={() => (previewPlan = false)}>关闭预览</button>
           {:else if field.sandbox}
             <span class="sbx"><i></i>推演中 · 不影响游戏</span>
             <button class="act" onclick={() => field.reset()}><Icon name="refresh" size={13} />回到识别结果</button>
@@ -981,6 +1113,9 @@
     fill: var(--fb-boss);
     opacity: 0.9;
   }
+  .board.final-mode .routes {
+    opacity: 0.45;
+  }
   .drag .routes {
     opacity: 0.35;
   }
@@ -1073,18 +1208,6 @@
     color: var(--fg-1);
     box-shadow: none;
   }
-  .auto {
-    position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 2px;
-    font-style: normal;
-    font-size: var(--fs-3xs);
-    line-height: 1.3;
-    text-align: center;
-    color: var(--fg-1);
-    background: rgb(var(--shade-rgb) / 0.65);
-  }
   .unit:hover .face {
     box-shadow:
       inset 0 0 0 1px var(--line-hi),
@@ -1160,10 +1283,112 @@
     outline: 2px dashed var(--mint);
     outline-offset: -1px;
   }
-  .unit.plan-preview .face {
-    outline: 2px solid var(--mint);
+  /* 终局锁定纯净预览 */
+  .final-unit {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    place-items: center;
+    width: 100%;
+    height: 100%;
+    cursor: default;
+  }
+  .final-face {
+    position: relative;
+    display: block;
+    width: 90%;
+    height: 90%;
+    background: var(--bg-4);
+    box-shadow: inset 0 -2px 0 var(--c);
+    overflow: hidden;
+  }
+  .final-face img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: center top;
+    pointer-events: none;
+  }
+  .final-unit.elite .final-face {
+    box-shadow:
+      inset 0 0 0 1px rgb(var(--gold-rgb) / 0.6),
+      inset 0 -2px 0 var(--c);
+  }
+  .final-unit.pending-place .final-face {
+    outline: 1.5px solid var(--mint);
+    outline-offset: 0;
+    box-shadow:
+      0 0 8px color-mix(in srgb, var(--mint) 55%, transparent),
+      inset 0 -2px 0 var(--c);
+  }
+  .final-unit.pending-place.from-bench .final-face {
+    outline: 1.5px solid var(--gold);
+    box-shadow:
+      0 0 8px color-mix(in srgb, var(--gold) 55%, transparent),
+      inset 0 -2px 0 var(--c);
+  }
+  .final-unit.in-place .final-face {
+    opacity: 0.72;
+    outline: 1px solid rgb(var(--mint-rgb) / 0.45);
     outline-offset: -1px;
-    box-shadow: 0 0 8px color-mix(in srgb, var(--mint) 60%, transparent);
+  }
+  .fname {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 0 2px;
+    font-style: normal;
+    font-size: max(7px, calc(var(--cell) * 0.19));
+    line-height: 1.2;
+    font-weight: 600;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: #fff;
+    background: rgb(0 0 0 / 0.76);
+    pointer-events: none;
+  }
+  .final-dir {
+    border-width: max(5px, calc(var(--cell) * 0.15));
+  }
+  .final-unit.pending-place.from-bench .final-dir.right {
+    border-left-color: var(--gold);
+  }
+  .final-unit.pending-place.from-bench .final-dir.left {
+    border-right-color: var(--gold);
+  }
+  .final-unit.pending-place.from-bench .final-dir.up {
+    border-bottom-color: var(--gold);
+  }
+  .final-unit.pending-place.from-bench .final-dir.down {
+    border-top-color: var(--gold);
+  }
+  .ok-badge {
+    position: absolute;
+    top: -2px;
+    right: -2px;
+    z-index: 4;
+    display: grid;
+    place-items: center;
+    width: max(12px, calc(var(--cell) * 0.34));
+    height: max(12px, calc(var(--cell) * 0.34));
+    border-radius: 50%;
+    font-size: max(8px, calc(var(--cell) * 0.24));
+    font-weight: 700;
+    line-height: 1;
+    color: var(--mint-ink);
+    background: var(--mint);
+    box-shadow: 0 0 0 1px var(--bg-0);
+    pointer-events: none;
+  }
+  .sbx.preview-note.waiting {
+    color: var(--gold);
+  }
+  .sbx.preview-note.waiting i {
+    background: var(--gold);
+    box-shadow: 0 0 6px rgb(var(--gold-rgb) / 0.8);
   }
   .plan {
     position: relative;
