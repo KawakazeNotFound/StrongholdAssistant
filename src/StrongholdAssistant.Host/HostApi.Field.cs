@@ -37,12 +37,11 @@ public sealed partial class HostApi
     private int _fieldGeneration;
     private int _fieldReaderGeneration;
     private Task _fieldIdentityWork = Task.CompletedTask;
+    private CancellationTokenSource? _fieldIdentityCts;
     private int? _fieldRestRound;
     private bool _lastDetailVisible;
     private long _fieldSurfaceGeneration;
-    private string? _lastAlphaArkFieldShopKey;
-    private int _lastAlphaArkRemainingDeploy = int.MinValue;
-    private long _lastAlphaArkFieldScanTicks;
+    private readonly AlphaArkFieldThrottle _alphaArkFieldThrottle = new();
 
     internal static bool ShouldRunAlphaArkFieldScan(
         int? fieldRound,
@@ -53,10 +52,9 @@ public sealed partial class HostApi
         int? remainingDeploy,
         long lastScanTicks,
         long nowTicks) =>
-        fieldRound != economyRound
-        || lastScanTicks == 0
-        || (shopKey != "collapsed" && !string.Equals(lastShopKey, shopKey, StringComparison.Ordinal))
-        || (remainingDeploy.HasValue && remainingDeploy.Value != lastRemainingDeploy);
+        AlphaArkFieldThrottle.ShouldRun(
+            fieldRound, economyRound, lastShopKey, shopKey,
+            lastRemainingDeploy, remainingDeploy, lastScanTicks, nowTicks);
 
     private void ObserveFieldPhase(EconomyReading? reading)
     {
@@ -201,17 +199,10 @@ public sealed partial class HostApi
                 : "collapsed";
             int? remainingDeploy = economy?.RemainingDeploy;
             long nowTicks = Environment.TickCount64;
-            bool needFieldScan = ShouldRunAlphaArkFieldScan(
-                Field?.Round, economy?.Round,
-                Volatile.Read(ref _lastAlphaArkFieldShopKey), shopKey,
-                Volatile.Read(ref _lastAlphaArkRemainingDeploy), remainingDeploy,
-                Volatile.Read(ref _lastAlphaArkFieldScanTicks), nowTicks);
+            bool needFieldScan = _alphaArkFieldThrottle.ShouldScan(
+                Field?.Round, economy?.Round, shopKey, remainingDeploy, nowTicks);
             if (_fieldReader is null || !needFieldScan || !await _fieldScanGate.WaitAsync(0)) return;
-            if (shopKey != "collapsed")
-                Volatile.Write(ref _lastAlphaArkFieldShopKey, shopKey);
-            if (remainingDeploy is int rd)
-                Volatile.Write(ref _lastAlphaArkRemainingDeploy, rd);
-            Volatile.Write(ref _lastAlphaArkFieldScanTicks, nowTicks);
+            _alphaArkFieldThrottle.RecordScan(shopKey, remainingDeploy, nowTicks);
             var frameCopy = (byte[])frame.Clone();
             var shopCopy = shop.ToArray();
             long startShopVersion = Volatile.Read(ref _shopStateVersion);
@@ -227,7 +218,7 @@ public sealed partial class HostApi
                         expectedShopVersion: startShopVersion, expectedSurfaceGeneration: startSurfaceGeneration);
                     if (Volatile.Read(ref _shopStateVersion) != startShopVersion)
                     {
-                        Volatile.Write(ref _lastAlphaArkFieldScanTicks, 0);
+                        _alphaArkFieldThrottle.InvalidateScan();
                         return;
                     }
                     bool nowFrozen;
@@ -297,46 +288,77 @@ public sealed partial class HostApi
         var geometry = _fieldReader.OverlayGeometry;
         var rest = !force && Settings.Collect && observation is { IsRest: true, MainScreen: true }
             ? await ReadCollectionRest(frame, capturedEconomy, shopVisible, shop, match) : null;
-        _fieldIdentityWork = Task.Run(() =>
+        var identityCts = new CancellationTokenSource();
+        var identityToken = identityCts.Token;
+        lock (_fieldGate)
         {
-            FieldState? changed = null;
-            bool publish = Settings.FieldAuto || force;
-            lock (_fieldGate)
+            // No callbacks are registered on identityCts, so Cancel flips state atomically before disposal in finally.
+            _fieldIdentityCts?.Cancel();
+            _fieldIdentityCts = identityCts;
+        }
+        var identityWork = Task.Run(() =>
+        {
+            try
             {
-                if (generation != _fieldGeneration || at < _actionsAppliedAt
-                    || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)
-                    || (expectedSurfaceGeneration.HasValue && _fieldSurfaceGeneration != expectedSurfaceGeneration.Value)) return;
-                if (observation.MainScreen && observation.IsRest && (publish || requested)) _inferredState = null;
-                _fieldTracker.ConfigureCandidatePool(match.BannedOperators, match.CustomPicks is null ? null : custom);
-                _fieldTracker.SeedRoster(strategy, custom, observation.Round, at);
-                var before = Settings.Collect ? _fieldTracker.State : null;
-                _comparingObservation = observation;
-                _collectionComparisons = Settings.Collect ? [] : null;
-                using (FieldRecognitionTiming.Measure("tracker"))
-                    if (_fieldTracker.Observe(observation, Settings.FieldAuto || AdviceMode || force || requested, force || requested)) changed = _fieldTracker.State;
-                if (observation.MainScreen && observation.IsRest && _fieldTracker.State is { } current && current.Round == observation.Round)
+                identityToken.ThrowIfCancellationRequested();
+                FieldState? changed = null;
+                bool publish = Settings.FieldAuto || force;
+                lock (_fieldGate)
                 {
-                    _nextField?.TrySetResult(current);
-                    _nextField = null;
+                    if (identityToken.IsCancellationRequested
+                        || generation != _fieldGeneration || at < _actionsAppliedAt
+                        || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)
+                        || (expectedSurfaceGeneration.HasValue && _fieldSurfaceGeneration != expectedSurfaceGeneration.Value)) return;
+                    if (observation.MainScreen && observation.IsRest && (publish || requested)) _inferredState = null;
+                    _fieldTracker.ConfigureCandidatePool(match.BannedOperators, match.CustomPicks is null ? null : custom);
+                    _fieldTracker.SeedRoster(strategy, custom, observation.Round, at);
+                    var before = Settings.Collect ? _fieldTracker.State : null;
+                    _comparingObservation = observation;
+                    _collectionComparisons = Settings.Collect ? [] : null;
+                    using (FieldRecognitionTiming.Measure("tracker"))
+                        if (_fieldTracker.Observe(observation, Settings.FieldAuto || AdviceMode || force || requested, force || requested)) changed = _fieldTracker.State;
+                    if (observation.MainScreen && observation.IsRest && _fieldTracker.State is { } current && current.Round == observation.Round)
+                    {
+                        _nextField?.TrySetResult(current);
+                        _nextField = null;
+                    }
+                    if (Settings.Collect) CollectObservation(frame, observation, before, _fieldTracker.State,
+                        _collectionComparisons?.ToArray() ?? [], force, collectionClock?.Elapsed.TotalMilliseconds ?? 0, rest);
+                    _collectionComparisons = null; _comparingObservation = null;
+                    if (publish) _fieldOverlayGeometry = geometry;
                 }
-                if (Settings.Collect) CollectObservation(frame, observation, before, _fieldTracker.State,
-                    _collectionComparisons?.ToArray() ?? [], force, collectionClock?.Elapsed.TotalMilliseconds ?? 0, rest);
-                _collectionComparisons = null; _comparingObservation = null;
-                if (publish) _fieldOverlayGeometry = geometry;
+                identityToken.ThrowIfCancellationRequested();
+                if (fieldMap != Field?.MapId) ScheduleStrategyAdvice(mapOnly: true);
+                using var publishTiming = FieldRecognitionTiming.Measure("publish");
+                if (publish) FieldOverlayChanged?.Invoke(Field, geometry);
+                if (changed is not null && publish)
+                {
+                    RecomputeTracking();
+                    _publishingManualField = force;
+                    try { Changed?.Invoke("field", changed); }
+                    finally { _publishingManualField = false; }
+                }
+                if (force) SchedulePlacementCore(force: true);
             }
-            if (fieldMap != Field?.MapId) ScheduleStrategyAdvice(mapOnly: true);
-            using var publishTiming = FieldRecognitionTiming.Measure("publish");
-            if (publish) FieldOverlayChanged?.Invoke(Field, geometry);
-            if (changed is not null && publish)
+            catch (OperationCanceledException)
             {
-                RecomputeTracking();
-                _publishingManualField = force;
-                try { Changed?.Invoke("field", changed); }
-                finally { _publishingManualField = false; }
+                ASPAssistant.Core.AppLogger.Info("Field", "Field identity work canceled by newer frame or reset.");
             }
-            if (force) SchedulePlacementCore(force: true);
+            catch (Exception ex)
+            {
+                ASPAssistant.Core.AppLogger.Warn("Field", $"Field identity work failed: {ex.Message}");
+            }
+            finally
+            {
+                lock (_fieldGate)
+                {
+                    if (ReferenceEquals(_fieldIdentityCts, identityCts)) _fieldIdentityCts = null;
+                }
+                identityCts.Dispose();
+            }
         });
-        await _fieldIdentityWork;
+        _fieldIdentityWork = identityWork;
+        await identityWork;
     }
 
     public FieldState SetFieldOperator(FieldCell cell, string? name)
@@ -369,9 +391,7 @@ public sealed partial class HostApi
     {
         InvalidateCollectionFrame();
         _fieldRestRound = null;
-        Volatile.Write(ref _lastAlphaArkFieldShopKey, null);
-        Volatile.Write(ref _lastAlphaArkRemainingDeploy, int.MinValue);
-        Volatile.Write(ref _lastAlphaArkFieldScanTicks, 0);
+        _alphaArkFieldThrottle.Reset();
         Volatile.Write(ref _lastObservedShopStateSig, null);
         Interlocked.Increment(ref _shopStateVersion);
         ResetPlacement();
@@ -379,6 +399,8 @@ public sealed partial class HostApi
         lock (_fieldGate)
         {
             _fieldGeneration++;
+            _fieldIdentityCts?.Cancel();
+            _fieldIdentityCts = null;
             _nextField?.TrySetResult(null);
             _nextField = null;
             _inferredState = null;

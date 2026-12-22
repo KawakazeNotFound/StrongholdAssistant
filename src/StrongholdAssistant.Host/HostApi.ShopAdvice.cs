@@ -53,6 +53,7 @@ public sealed partial class HostApi
     // 清除也是带版本的消息，订阅端能忽略排队中的旧建议。
     internal void LeaveAdviceShop(bool interrupted = true, bool clearMessage = true)
     {
+        ShopAdvice? cleared = null;
         lock (_fieldGate)
         {
             if (interrupted)
@@ -65,43 +66,62 @@ public sealed partial class HostApi
             _priorAdviceRest = null;
             _shopEconomyStable = false;
             _alphaArkShopStable = false;
-            if (clearMessage) ClearShopAdvice();
+            if (clearMessage) cleared = ClearShopAdviceLocked();
         }
+        NotifyShopAdviceCleared(cleared);
+    }
+
+    private (ShopAdvice Advice, string Engine)? PublishAlphaArkStatusLocked(string reason)
+    {
+        if (_shopClosed || !Settings.ShopAdvice || !AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+            return null;
+        string engine = Settings.ShopAdviceEngine;
+        string statusKey = $"status:{engine}:{reason}";
+        if (_shopAdviceKey == statusKey) return null;
+        _shopAdviceKey = statusKey;
+        _lastShopAdvice = null;
+        var advice = new ShopAdvice(++_shopRevision, engine, "unavailable", [reason], null, null);
+        return (advice, engine);
+    }
+
+    private void NotifyAlphaArkStatus((ShopAdvice Advice, string Engine)? pending, string? reason)
+    {
+        if (pending is not { } p) return;
+        ASPAssistant.Core.AppLogger.Info("AlphaArk", $"engine={p.Engine} status=unavailable reason={reason}");
+        Changed?.Invoke("shopAdvice", p.Advice);
     }
 
     internal void PublishAlphaArkStatus(string reason)
     {
-        lock (_fieldGate)
-        {
-            if (_shopClosed || !Settings.ShopAdvice || !AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
-                return;
-            string engine = Settings.ShopAdviceEngine;
-            string statusKey = $"status:{engine}:{reason}";
-            if (_shopAdviceKey == statusKey) return;
-            _shopAdviceKey = statusKey;
-            _lastShopAdvice = null;
-            var advice = new ShopAdvice(++_shopRevision, engine, "unavailable", [reason], null, null);
-            ASPAssistant.Core.AppLogger.Info("AlphaArk", $"engine={engine} status=unavailable reason={reason}");
-            Changed?.Invoke("shopAdvice", advice);
-        }
+        (ShopAdvice Advice, string Engine)? pending;
+        lock (_fieldGate) pending = PublishAlphaArkStatusLocked(reason);
+        NotifyAlphaArkStatus(pending, reason);
+    }
+
+    private ShopAdvice? ClearShopAdviceLocked()
+    {
+        if (_shopAdviceKey == null && _lastShopAdvice == null) return null;
+        _shopAdviceKey = null;
+        _lastShopAdvice = null;
+        _alphaArkShopCurrentlyOpen = false;
+        _alphaArkUnstableFrames = 0;
+        _lastReadyShopSignature = null;
+        _lastReadyRound = null;
+        return new ShopAdvice(++_shopRevision, ActiveShopModelId, "unavailable", [], null, null);
+    }
+
+    private void NotifyShopAdviceCleared(ShopAdvice? cleared)
+    {
+        if (cleared is null) return;
+        Changed?.Invoke("shopAdvice", cleared);
+        ClearAlphaArkPlacement(cleared.StateRevision);
     }
 
     internal void ClearShopAdvice()
     {
-        long? clearRevision = null;
-        lock (_fieldGate)
-        {
-            if (_shopAdviceKey == null && _lastShopAdvice == null) return;
-            _shopAdviceKey = null;
-            _lastShopAdvice = null;
-            _alphaArkShopCurrentlyOpen = false;
-            _alphaArkUnstableFrames = 0;
-            _lastReadyShopSignature = null;
-            _lastReadyRound = null;
-            clearRevision = ++_shopRevision;
-            Changed?.Invoke("shopAdvice", new ShopAdvice(clearRevision.Value, ActiveShopModelId, "unavailable", [], null, null));
-        }
-        if (clearRevision.HasValue) ClearAlphaArkPlacement(clearRevision.Value);
+        ShopAdvice? cleared;
+        lock (_fieldGate) cleared = ClearShopAdviceLocked();
+        NotifyShopAdviceCleared(cleared);
     }
 
     private bool IsShopRevisionStale(long revision)
@@ -142,6 +162,7 @@ public sealed partial class HostApi
     private void CountShop(MatchState state)
     {
         int round = state.Round.Value!.Value;
+        if (_countedRound == round && ReferenceEquals(_countedShop, state)) return;
         if (_countedRound != round)
         {
             _countedShop = null;
@@ -218,127 +239,196 @@ public sealed partial class HostApi
 
     internal Task UpdateShopAdviceAsync()
     {
+        bool delegateCollapsed = false;
+        bool shouldRun = false;
+        ShopAdvice? cleared = null;
+        (ShopAdvice Advice, string Engine)? statusPending = null;
+        string? statusReason = null;
+        string engine = "";
+        string modelsDir = "";
+        bool useAlphaArk = false;
+        MatchState state = null!;
+        ShopContext context = null!;
+        string? readySig = null;
+        int? readyRound = null;
+        long revision = 0;
         lock (_fieldGate)
         {
             if (_shopClosed || !AdviceMode)
-            { ClearShopAdvice(); return Task.CompletedTask; }
-            string engine = Settings.ShopAdviceEngine;
-            string modelsDir = Settings.AlphaArkModelsDir;
-            bool useAlphaArk = AlphaArkRuntime.IsAlphaArkEngine(engine);
-            if (useAlphaArk)
             {
-                if (_matchRest?.Economy is not { IsRest: true, Round: not null })
-                { ClearShopAdvice(); return Task.CompletedTask; }
-                if (!_alphaArkShopStable)
-                {
-                    if (!Volatile.Read(ref _alphaArkShopCurrentlyOpen))
-                        return UpdateCollapsedAlphaArkPlacementAsync();
-                    string? currentSig = CurrentAlphaArkShopSignature(_matchRest);
-                    if (_lastShopAdvice?.Status == "ready" && currentSig != null
-                        && string.Equals(currentSig, _lastReadyShopSignature, StringComparison.Ordinal))
-                    {
-                        _alphaArkUnstableFrames++;
-                        if (_alphaArkUnstableFrames < 3) return Task.CompletedTask;
-                    }
-                    if (_matchRest.Economy.Money is null || _matchRest.Economy.Level is null)
-                        PublishAlphaArkStatus("economy");
-                    else
-                        PublishAlphaArkStatus("shopWaiting");
-                    return Task.CompletedTask;
-                }
-                _alphaArkUnstableFrames = 0;
+                cleared = ClearShopAdviceLocked();
             }
-            else if (_priorAdviceMode != Match.Mode?.Id || !_shopEconomyStable || _phase != "rest" || _matchRest?.Economy.Round == null)
-            { ClearShopAdvice(); return Task.CompletedTask; }
-            var state = GetMatchState();
-            var context = ShopInputs(state);
-            var key = JsonSerializer.Serialize(new { engine, modelsDir, state, context }, JsonOptions);
-            if (_shopAdviceKey == key) return Task.CompletedTask;
-            bool keepReadyWhileUpdating = useAlphaArk && _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
-            string? readySig = useAlphaArk ? CurrentAlphaArkShopSignature(_matchRest) : null;
-            int? readyRound = state.Round.Value;
-            if (!keepReadyWhileUpdating)
+            else
             {
-                bool shopOpen = _alphaArkShopCurrentlyOpen;
-                ClearShopAdvice();
-                _alphaArkShopCurrentlyOpen = shopOpen;
-            }
-            _shopAdviceKey = key;
-            long revision = ++_shopRevision;
-            return Task.Run(() =>
-            {
-                ShopAdvice advice;
-                lock (_shopModelGate)
-                {
-                    lock (_fieldGate) if (revision != _shopRevision || _shopClosed) return;
-                    if (useAlphaArk)
-                    {
-                        var clock = System.Diagnostics.Stopwatch.StartNew();
-                        try { advice = _alphaArkPolicy.Predict(revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision)); }
-                        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
-                        {
-                            ASPAssistant.Core.AppLogger.Error("AlphaArk", $"Predict failed engine={engine}: {ex.Message}");
-                            advice = new(revision, engine, "unavailable", ["alphaArkError"], null, null);
-                        }
-                        clock.Stop();
-                        if (advice.Status == "ready" && advice.Action is { } act)
-                        {
-                            string missingSuffix = advice.MissingInputs.Length > 0
-                                ? $" missing=[{string.Join(",", advice.MissingInputs)}]"
-                                : "";
-                            ASPAssistant.Core.AppLogger.Info("AlphaArk",
-                                $"engine={engine} r={state.Round.Value} lv={state.Level.Value} money={state.Money.Value} action={act.Kind} label=\"{act.Label}\" share={advice.Preference?.TopShare:P1} elapsedMs={clock.ElapsedMilliseconds}{missingSuffix}");
-                        }
-                        else
-                            ASPAssistant.Core.AppLogger.Info("AlphaArk",
-                                $"engine={engine} r={state.Round.Value} lv={state.Level.Value} money={state.Money.Value} status={advice.Status} missing=[{string.Join(",", advice.MissingInputs)}] elapsedMs={clock.ElapsedMilliseconds}");
-                    }
-                    else
-                    {
-                        try { advice = _shopPolicy.Value.Predict(revision, state, context); }
-                        catch (Exception ex) when (ex is IOException or JsonException or OnnxRuntimeException)
-                        { advice = new(revision, ShopPolicy.ModelId, "unavailable", ["model"], null, null); }
-                    }
-                }
-                lock (_fieldGate)
-                {
-                    if (revision != _shopRevision || _shopClosed) return;
-                    _lastShopAdvice = advice;
-                    if (advice.Status == "ready")
-                    {
-                        _lastReadyShopSignature = readySig;
-                        _lastReadyRound = readyRound;
-                    }
-                    else
-                    {
-                        _lastReadyShopSignature = null;
-                        _lastReadyRound = null;
-                    }
-                    Changed?.Invoke("shopAdvice", advice);
-                }
+                engine = Settings.ShopAdviceEngine;
+                modelsDir = Settings.AlphaArkModelsDir;
+                useAlphaArk = AlphaArkRuntime.IsAlphaArkEngine(engine);
+                bool ready = true;
                 if (useAlphaArk)
                 {
-                    if (advice is { Moves: { Length: > 0 } moves })
+                    if (_matchRest?.Economy is not { IsRest: true, Round: not null })
                     {
-                        string placementLabel;
-                        if (advice.Status == "ready")
+                        cleared = ClearShopAdviceLocked();
+                        ready = false;
+                    }
+                    else if (!_alphaArkShopStable)
+                    {
+                        ready = false;
+                        if (!Volatile.Read(ref _alphaArkShopCurrentlyOpen))
                         {
-                            string actionLabel = advice.Action?.Label ?? advice.Action?.Kind ?? "决策";
-                            placementLabel = advice.Action?.Kind is "field" or "bench" or "end"
-                                ? actionLabel
-                                : $"当前场上推荐站位（同时建议：{actionLabel}）";
+                            delegateCollapsed = true;
                         }
                         else
                         {
-                            placementLabel = "当前场上推荐站位（展开商店后更新本步决策）";
+                            string? currentSig = CurrentAlphaArkShopSignature(_matchRest);
+                            bool keepWhileUnstable = _lastShopAdvice?.Status == "ready" && currentSig != null
+                                && string.Equals(currentSig, _lastReadyShopSignature, StringComparison.Ordinal)
+                                && ++_alphaArkUnstableFrames < 3;
+                            if (!keepWhileUnstable)
+                            {
+                                statusReason = _matchRest.Economy.Money is null || _matchRest.Economy.Level is null
+                                    ? "economy" : "shopWaiting";
+                                statusPending = PublishAlphaArkStatusLocked(statusReason);
+                            }
                         }
-                        PublishAlphaArkPlacement(moves, placementLabel, revision);
                     }
                     else
-                        ClearAlphaArkPlacement(revision);
+                    {
+                        _alphaArkUnstableFrames = 0;
+                    }
                 }
-            });
+                else if (_priorAdviceMode != Match.Mode?.Id || !_shopEconomyStable || _phase != "rest" || _matchRest?.Economy.Round == null)
+                {
+                    cleared = ClearShopAdviceLocked();
+                    ready = false;
+                }
+                if (ready)
+                {
+                    state = GetMatchState();
+                    context = ShopInputs(state);
+                    var key = JsonSerializer.Serialize(new { engine, modelsDir, state, context }, JsonOptions);
+                    if (_shopAdviceKey != key)
+                    {
+                        bool keepReadyWhileUpdating = useAlphaArk && _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
+                        readySig = useAlphaArk ? CurrentAlphaArkShopSignature(_matchRest) : null;
+                        readyRound = state.Round.Value;
+                        if (!keepReadyWhileUpdating)
+                        {
+                            bool shopOpen = _alphaArkShopCurrentlyOpen;
+                            cleared = ClearShopAdviceLocked();
+                            _alphaArkShopCurrentlyOpen = shopOpen;
+                        }
+                        _shopAdviceKey = key;
+                        revision = ++_shopRevision;
+                        shouldRun = true;
+                    }
+                }
+            }
         }
+        if (delegateCollapsed) return UpdateCollapsedAlphaArkPlacementAsync();
+        NotifyAlphaArkStatus(statusPending, statusReason);
+        if (!shouldRun)
+        {
+            NotifyShopAdviceCleared(cleared);
+            return Task.CompletedTask;
+        }
+        if (cleared is not null)
+        {
+            Changed?.Invoke("shopAdvice", cleared);
+            ClearAlphaArkPlacement(revision);
+        }
+        return Task.Run(() =>
+        {
+            ShopAdvice advice;
+            lock (_shopModelGate)
+            {
+                lock (_fieldGate) if (revision != _shopRevision || _shopClosed) return;
+                if (useAlphaArk)
+                {
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    try { advice = _alphaArkPolicy.Predict(revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision)); }
+                    catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
+                    {
+                        ASPAssistant.Core.AppLogger.Error("AlphaArk", $"Predict failed engine={engine}: {ex.Message}");
+                        advice = new(revision, engine, "unavailable", ["alphaArkError"], null, null);
+                    }
+                    clock.Stop();
+                    if (advice.Status == "ready" && advice.Action is { } act)
+                    {
+                        string missingSuffix = advice.MissingInputs.Length > 0
+                            ? $" missing=[{string.Join(",", advice.MissingInputs)}]"
+                            : "";
+                        ASPAssistant.Core.AppLogger.Info("AlphaArk",
+                            $"engine={engine} r={state.Round.Value} lv={state.Level.Value} money={state.Money.Value} action={act.Kind} label=\"{act.Label}\" share={advice.Preference?.TopShare:P1} elapsedMs={clock.ElapsedMilliseconds}{missingSuffix}");
+                    }
+                    else
+                        ASPAssistant.Core.AppLogger.Info("AlphaArk",
+                            $"engine={engine} r={state.Round.Value} lv={state.Level.Value} money={state.Money.Value} status={advice.Status} missing=[{string.Join(",", advice.MissingInputs)}] elapsedMs={clock.ElapsedMilliseconds}");
+                }
+                else
+                {
+                    try { advice = _shopPolicy.Value.Predict(revision, state, context); }
+                    catch (Exception ex) when (ex is IOException or JsonException or OnnxRuntimeException)
+                    { advice = new(revision, ShopPolicy.ModelId, "unavailable", ["model"], null, null); }
+                }
+            }
+            CompleteShopAdvicePublish(revision, advice, useAlphaArk, readySig, readyRound, dedupeContent: false, collapsed: false);
+        });
+    }
+
+    private void CompleteShopAdvicePublish(
+        long revision,
+        ShopAdvice advice,
+        bool useAlphaArk,
+        string? readySig,
+        int? readyRound,
+        bool dedupeContent,
+        bool collapsed)
+    {
+        bool emit;
+        lock (_fieldGate)
+        {
+            if (revision != _shopRevision || _shopClosed) return;
+            emit = !dedupeContent || !SameAdviceContent(_lastShopAdvice, advice);
+            _lastShopAdvice = advice;
+            if (advice.Status == "ready")
+            {
+                _lastReadyShopSignature = readySig;
+                _lastReadyRound = readyRound;
+            }
+            else
+            {
+                _lastReadyShopSignature = null;
+                _lastReadyRound = null;
+            }
+        }
+        if (emit) Changed?.Invoke("shopAdvice", advice);
+        if (!useAlphaArk) return;
+        if (advice is { Moves: { Length: > 0 } moves })
+        {
+            string placementLabel;
+            if (advice.Status == "ready")
+            {
+                if (collapsed)
+                {
+                    placementLabel = advice.Action?.Label ?? "推荐站位";
+                }
+                else
+                {
+                    string actionLabel = advice.Action?.Label ?? advice.Action?.Kind ?? "决策";
+                    placementLabel = advice.Action?.Kind is "field" or "bench" or "end"
+                        ? actionLabel
+                        : $"当前场上推荐站位（同时建议：{actionLabel}）";
+                }
+            }
+            else
+            {
+                placementLabel = "当前场上推荐站位（展开商店后更新本步决策）";
+            }
+            PublishAlphaArkPlacement(moves, placementLabel, revision);
+        }
+        else
+            ClearAlphaArkPlacement(revision);
     }
 
     private static bool SameAdviceContent(ShopAdvice? a, ShopAdvice b) =>
@@ -354,127 +444,151 @@ public sealed partial class HostApi
 
     internal Task UpdateCollapsedAlphaArkPlacementAsync()
     {
+        bool shouldRun = false;
+        ShopAdvice? cleared = null;
+        (ShopAdvice Advice, string Engine)? statusPending = null;
+        string? statusReason = null;
+        string engine = "";
+        string modelsDir = "";
+        MatchState state = null!;
+        ShopContext context = null!;
+        int? readyRound = null;
+        long revision = 0;
         lock (_fieldGate)
         {
             if (_shopClosed || !AdviceMode)
-            { ClearShopAdvice(); return Task.CompletedTask; }
-            string engine = Settings.ShopAdviceEngine;
-            string modelsDir = Settings.AlphaArkModelsDir;
-            if (!AlphaArkRuntime.IsAlphaArkEngine(engine)) return Task.CompletedTask;
-            if (_matchRest?.Economy is not { IsRest: true, Round: not null })
-            { ClearShopAdvice(); return Task.CompletedTask; }
-
-            var state = GetMatchState();
-            bool finishedSpending = state.Money.Value == 0 && (_matchRest.Economy.FreeRefreshCount ?? 0) == 0;
-            bool hasBoardForLayout = state.Units.Value?.Any(u => u.Zone.Value == "board") == true
-                && !string.IsNullOrEmpty(state.MapId.Value);
-
-            if (!finishedSpending && !hasBoardForLayout)
             {
-                PublishAlphaArkStatus("shopClosed");
-                return Task.CompletedTask;
+                cleared = ClearShopAdviceLocked();
             }
-
-            // Do NOT call CountShop(state) when the shop is collapsed, or empty slots would overwrite shop counters.
-            int? boardCount = state.Units.Value?.Count(u => u.Zone.Value == "board");
-            if (_matchRest.Economy.RemainingDeploy is int realRd && state.Round.Value is int rdRound)
-                _lastKnownRemainingDeploy = (rdRound, realRd);
-            int? effectiveRd = _matchRest.Economy.RemainingDeploy
-                ?? (_lastKnownRemainingDeploy is { } prevRd && prevRd.Round == state.Round.Value ? prevRd.Value : null);
-            int? cap = boardCount.HasValue && effectiveRd.HasValue ? boardCount.Value + effectiveRd.Value : null;
-            var context = new ShopContext(
-                _shopInitialHp,
-                null,
-                null,
-                _shopActions,
-                _shopBuys,
-                _shopRefreshes,
-                cap,
-                EquipmentSlot: _equipmentSlot,
-                RoundActionsComplete: _roundActionsComplete,
-                Sells: _shopSells,
-                FreeRefreshCount: _matchRest.Economy.FreeRefreshCount,
-                IsPromoOffer: false);
-
-            var unitsKey = state.Units.Value is null ? null
-                : string.Join(";", state.Units.Value
-                    .Select(u => $"{u.Zone.Value}:{u.Col.Value}:{u.Row.Value}:{u.Operator.Value?.Name.Value}:{u.Elite.Value}:{string.Join(",", (u.Equipment.Value ?? []).Select(e => $"{e.Name.Value}:{e.Elite.Value}"))}")
-                    .Order(StringComparer.Ordinal));
-            var covKey = state.Covenants.Value is null ? null
-                : string.Join(",", state.Covenants.Value
-                    .Select(c => $"{c.Id.Value}:{(c.Incomplete.Value == true ? 1 : 0)}:{c.Layers.Value ?? 0}")
-                    .Order(StringComparer.Ordinal));
-            var key = JsonSerializer.Serialize(new
+            else
             {
-                collapsed = true,
-                engine,
-                modelsDir,
-                mode = state.ModeId.Value,
-                round = state.Round.Value,
-                map = state.MapId.Value,
-                boss = state.BossId.Value,
-                band = state.StrategyId.Value,
-                level = state.Level.Value,
-                money = state.Money.Value,
-                hp = state.Hp.Value,
-                upgrade = state.UpgradeCost.Value,
-                free = context.FreeRefreshCount,
-                cap = context.DeployCap,
-                units = unitsKey,
-                covenants = covKey,
-                steps = context.Actions,
-                buys = context.Buys,
-                sells = context.Sells,
-                refreshes = context.Refreshes
-            }, JsonOptions);
-            if (_shopAdviceKey == key) return Task.CompletedTask;
+                engine = Settings.ShopAdviceEngine;
+                modelsDir = Settings.AlphaArkModelsDir;
+                if (AlphaArkRuntime.IsAlphaArkEngine(engine))
+                {
+                    if (_matchRest?.Economy is not { IsRest: true, Round: not null })
+                    {
+                        cleared = ClearShopAdviceLocked();
+                    }
+                    else
+                    {
+                        state = GetMatchState();
+                        bool finishedSpending = state.Money.Value == 0 && (_matchRest.Economy.FreeRefreshCount ?? 0) == 0;
+                        bool hasBoardForLayout = state.Units.Value?.Any(u => u.Zone.Value == "board") == true
+                            && !string.IsNullOrEmpty(state.MapId.Value);
 
-            bool keepReadyWhileUpdating = _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
-            int? readyRound = state.Round.Value;
-            if (!keepReadyWhileUpdating) ClearShopAdvice();
-            _shopAdviceKey = key;
-            long revision = ++_shopRevision;
-            return Task.Run(() =>
-            {
-                ShopAdvice advice;
-                lock (_shopModelGate)
-                {
-                    lock (_fieldGate) if (revision != _shopRevision || _shopClosed) return;
-                    var clock = System.Diagnostics.Stopwatch.StartNew();
-                    try
-                    {
-                        advice = _alphaArkPolicy.PredictCollapsedPlacement(
-                            revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision));
+                        if (!finishedSpending && !hasBoardForLayout)
+                        {
+                            statusReason = "shopClosed";
+                            statusPending = PublishAlphaArkStatusLocked(statusReason);
+                        }
+                        else
+                        {
+                            // Do NOT call CountShop(state) when the shop is collapsed, or empty slots would overwrite shop counters.
+                            int? boardCount = state.Units.Value?.Count(u => u.Zone.Value == "board");
+                            if (_matchRest.Economy.RemainingDeploy is int realRd && state.Round.Value is int rdRound)
+                                _lastKnownRemainingDeploy = (rdRound, realRd);
+                            int? effectiveRd = _matchRest.Economy.RemainingDeploy
+                                ?? (_lastKnownRemainingDeploy is { } prevRd && prevRd.Round == state.Round.Value ? prevRd.Value : null);
+                            int? cap = boardCount.HasValue && effectiveRd.HasValue ? boardCount.Value + effectiveRd.Value : null;
+                            context = new ShopContext(
+                                _shopInitialHp,
+                                null,
+                                null,
+                                _shopActions,
+                                _shopBuys,
+                                _shopRefreshes,
+                                cap,
+                                EquipmentSlot: _equipmentSlot,
+                                RoundActionsComplete: _roundActionsComplete,
+                                Sells: _shopSells,
+                                FreeRefreshCount: _matchRest.Economy.FreeRefreshCount,
+                                IsPromoOffer: false);
+
+                            var unitsKey = state.Units.Value is null ? null
+                                : string.Join(";", state.Units.Value
+                                    .Select(u => $"{u.Zone.Value}:{u.Col.Value}:{u.Row.Value}:{u.Operator.Value?.Name.Value}:{u.Elite.Value}:{string.Join(",", (u.Equipment.Value ?? []).Select(e => $"{e.Name.Value}:{e.Elite.Value}"))}")
+                                    .Order(StringComparer.Ordinal));
+                            var covKey = state.Covenants.Value is null ? null
+                                : string.Join(",", state.Covenants.Value
+                                    .Select(c => $"{c.Id.Value}:{(c.Incomplete.Value == true ? 1 : 0)}:{c.Layers.Value ?? 0}")
+                                    .Order(StringComparer.Ordinal));
+                            var bagKey = state.Bag.Value is null ? null
+                                : string.Join(";", state.Bag.Value
+                                    .OrderBy(b => b.Slot.Value ?? -1)
+                                    .Select(b => $"{b.Slot.Value}:{b.Item.Value?.Name.Value}:{b.Elite.Value}:{(b.Occluded.Value == true ? 1 : 0)}"));
+                            var key = JsonSerializer.Serialize(new
+                            {
+                                collapsed = true,
+                                engine,
+                                modelsDir,
+                                mode = state.ModeId.Value,
+                                round = state.Round.Value,
+                                map = state.MapId.Value,
+                                boss = state.BossId.Value,
+                                band = state.StrategyId.Value,
+                                level = state.Level.Value,
+                                money = state.Money.Value,
+                                hp = state.Hp.Value,
+                                upgrade = state.UpgradeCost.Value,
+                                free = context.FreeRefreshCount,
+                                cap = context.DeployCap,
+                                units = unitsKey,
+                                bag = bagKey,
+                                covenants = covKey,
+                                steps = context.Actions,
+                                buys = context.Buys,
+                                sells = context.Sells,
+                                refreshes = context.Refreshes
+                            }, JsonOptions);
+                            if (_shopAdviceKey != key)
+                            {
+                                bool keepReadyWhileUpdating = _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
+                                readyRound = state.Round.Value;
+                                if (!keepReadyWhileUpdating) cleared = ClearShopAdviceLocked();
+                                _shopAdviceKey = key;
+                                revision = ++_shopRevision;
+                                shouldRun = true;
+                            }
+                        }
                     }
-                    catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
-                    {
-                        ASPAssistant.Core.AppLogger.Error("AlphaArk", $"Collapsed placement failed engine={engine}: {ex.Message}");
-                        advice = new(revision, engine, "unavailable", ["shopClosed"], null, null);
-                    }
-                    clock.Stop();
-                    ASPAssistant.Core.AppLogger.Info("AlphaArk",
-                        $"collapsed engine={engine} r={state.Round.Value} money={state.Money.Value} status={advice.Status} action={advice.Action?.Kind ?? "none"} moves={advice.Moves?.Length ?? 0} elapsedMs={clock.ElapsedMilliseconds}");
                 }
-                lock (_fieldGate)
-                {
-                    if (revision != _shopRevision || _shopClosed) return;
-                    bool emit = !SameAdviceContent(_lastShopAdvice, advice);
-                    _lastShopAdvice = advice;
-                    _lastReadyShopSignature = null;
-                    _lastReadyRound = advice.Status == "ready" ? readyRound : null;
-                    if (emit) Changed?.Invoke("shopAdvice", advice);
-                }
-                if (advice.Moves is { Length: > 0 } moves)
-                {
-                    string placementLabel = advice.Status == "ready"
-                        ? advice.Action?.Label ?? "推荐站位"
-                        : "当前场上推荐站位（展开商店后更新本步决策）";
-                    PublishAlphaArkPlacement(moves, placementLabel, revision);
-                }
-                else
-                    ClearAlphaArkPlacement(revision);
-            });
+            }
         }
+        NotifyAlphaArkStatus(statusPending, statusReason);
+        if (!shouldRun)
+        {
+            NotifyShopAdviceCleared(cleared);
+            return Task.CompletedTask;
+        }
+        if (cleared is not null)
+        {
+            Changed?.Invoke("shopAdvice", cleared);
+            ClearAlphaArkPlacement(revision);
+        }
+        return Task.Run(() =>
+        {
+            ShopAdvice advice;
+            lock (_shopModelGate)
+            {
+                lock (_fieldGate) if (revision != _shopRevision || _shopClosed) return;
+                var clock = System.Diagnostics.Stopwatch.StartNew();
+                try
+                {
+                    advice = _alphaArkPolicy.PredictCollapsedPlacement(
+                        revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision));
+                }
+                catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
+                {
+                    ASPAssistant.Core.AppLogger.Error("AlphaArk", $"Collapsed placement failed engine={engine}: {ex.Message}");
+                    advice = new(revision, engine, "unavailable", ["shopClosed"], null, null);
+                }
+                clock.Stop();
+                ASPAssistant.Core.AppLogger.Info("AlphaArk",
+                    $"collapsed engine={engine} r={state.Round.Value} money={state.Money.Value} status={advice.Status} action={advice.Action?.Kind ?? "none"} moves={advice.Moves?.Length ?? 0} elapsedMs={clock.ElapsedMilliseconds}");
+            }
+            CompleteShopAdvicePublish(revision, advice, useAlphaArk: true, readySig: null, readyRound, dedupeContent: true, collapsed: true);
+        });
     }
 
     internal void CloseShopAdvice()

@@ -12,6 +12,7 @@ namespace StrongholdAssistant.Host;
 public sealed class ShopMarkerLayer : Canvas
 {
     private static readonly MarkerStyle AdviceStyle = new(true, "#22E3B2");
+    private const double SizeTolerancePx = 1.5;
     private readonly Dictionary<string, FrameworkElement> _markers = [];
     private (double Width, double Height) _viewport;
     private MarkerStyles _styles = new();
@@ -49,7 +50,9 @@ public sealed class ShopMarkerLayer : Canvas
             double w = r.Width * width, h = r.Height * height;
             int kind = KindOf(item);
             if (_markers.TryGetValue(item.Id, out var old) &&
-                (!Equals(old.Tag, kind) || old.Width != w || old.Height != h))
+                (!Equals(old.Tag, kind)
+                    || Math.Abs(old.Width - w) > SizeTolerancePx
+                    || Math.Abs(old.Height - h) > SizeTolerancePx))
                 Retire(item.Id, animate && !resized);
             if (!_markers.TryGetValue(item.Id, out var marker))
             {

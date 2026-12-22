@@ -44,6 +44,28 @@ public sealed partial class HostApi
             >= 9 and <= 14 => "HARD", >= 15 and <= 20 => "ABYSS", _ => null };
     }
 
+    private sealed record MatchCatalogIndex(
+        Dictionary<string, JsonElement> OpsByName,
+        Dictionary<string, JsonElement> ItemsByName,
+        Dictionary<string, string?> CovenantKindsById);
+
+    private MatchCatalogIndex? _matchCatalogIndex;
+
+    // Catalog is immutable after HostApi construction, so build lookup indexes once per instance.
+    private MatchCatalogIndex GetMatchCatalogIndex()
+    {
+        var cached = Volatile.Read(ref _matchCatalogIndex);
+        if (cached is not null) return cached;
+        var opsByName = Catalog.GetProperty("operators").EnumerateArray()
+            .ToDictionary(o => o.GetProperty("name").GetString()!);
+        var itemsByName = Catalog.GetProperty("equipment").EnumerateArray()
+            .ToDictionary(o => o.GetProperty("name").GetString()!);
+        var covenantKindsById = Catalog.GetProperty("covenants").EnumerateArray()
+            .ToDictionary(c => c.GetProperty("id").GetString()!, c => c.GetProperty("kind").GetString());
+        var created = new MatchCatalogIndex(opsByName, itemsByName, covenantKindsById);
+        return Interlocked.CompareExchange(ref _matchCatalogIndex, created, null) ?? created;
+    }
+
     public MatchState GetMatchState()
     {
         var match = Match;
@@ -64,8 +86,9 @@ public sealed partial class HostApi
         if (field?.Round != round) field = null;
         if (rest?.Economy.Round != round) rest = null;
         var economy = !covered.HasValue && match.Economy?.Round == round ? match.Economy : null;
-        var ops = Catalog.GetProperty("operators").EnumerateArray().ToDictionary(o => o.GetProperty("name").GetString()!);
-        var items = Catalog.GetProperty("equipment").EnumerateArray().ToDictionary(o => o.GetProperty("name").GetString()!);
+        var catalogIndex = GetMatchCatalogIndex();
+        var ops = catalogIndex.OpsByName;
+        var items = catalogIndex.ItemsByName;
         MatchEntity Entity(string name, string source = "read")
         {
             bool op = ops.TryGetValue(name, out var row);
@@ -103,8 +126,7 @@ public sealed partial class HostApi
                 Price = NumberFact(priceKnown || price > 0 ? price : null), Bought = BoolFact(false) };
             cards[slot] = card;
         }
-        var kinds = Catalog.GetProperty("covenants").EnumerateArray().ToDictionary(
-            c => c.GetProperty("id").GetString()!, c => c.GetProperty("kind").GetString());
+        var kinds = catalogIndex.CovenantKindsById;
         var selection = match.Source == "none" ? [] : match.Covenants.Where(c => c.SelectionSource != null).ToArray();
         var bar = match.CovenantBar.Where(c => c.Round == round && round.HasValue).ToDictionary(c => c.Id);
         var covenants = selection.Select(c => c.Id).Union(bar.Keys).Select(id =>
@@ -134,6 +156,14 @@ public sealed partial class HostApi
             Frozen = BoolFact(rest?.Economy.Frozen), RefreshCost = NumberFact(rest?.Economy.RefreshCost),
             UpgradeProgress = NumberFact(rest?.Economy.UpgradeProgress),
             UpgradeCost = NumberFact(rest?.Economy.UpgradeCost ?? economy?.UpgradeCost),
-            Units = ListFact(field?.Units.Select(Unit).ToArray(), inferred ? "inferred" : "read"), Shop = cards };
+            Units = ListFact(field?.Units.Select(Unit).ToArray(), inferred ? "inferred" : "read"),
+            Bag = ListFact(field?.Bag?.Select(slot => new MatchBagSlot
+            {
+                Slot = NumberFact(slot.Slot),
+                Item = slot.Name is null ? MatchFact<MatchEntity?>.Unknown : MatchFact<MatchEntity?>.Of(Entity(slot.Name)),
+                Elite = BoolFact(slot.Elite),
+                Occluded = BoolFact(slot.Occluded)
+            }).ToArray(), inferred ? "inferred" : "read"),
+            Shop = cards };
     }
 }
