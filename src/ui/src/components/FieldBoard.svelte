@@ -119,13 +119,13 @@
     } catch {}
   })
   const moveN = $derived(field.plan ? field.plan.moves.filter((m) => !sameCell(m.from, m.to)).length : 0)
-  const isPreviewing = $derived(previewPlan && !!field.plan && moveN > 0 && !field.sandbox)
+  const isPreviewing = $derived(previewPlan && !!field.plan && !field.planStale && moveN > 0 && !field.sandbox)
   const isPlanMoved = (u: FieldUnit, at: FieldCell) =>
     !!field.plan?.moves.some((m) => sameCell(m.from, u) && sameCell(m.to, at) && !sameCell(m.from, m.to))
   const isPlanSrc = (u: FieldUnit) =>
     showPlan && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
   const displayLayout = $derived.by(() => {
-    if (!isPreviewing || !field.plan) return field.layout
+    if (!isPreviewing || !field.plan || field.planStale) return field.layout
     const targets = new Map<string, FieldCell>()
     for (const m of field.plan.moves) targets.set(cellKey(m.from), m.to)
     return field.layout.map((x) => {
@@ -594,16 +594,26 @@
             {@const worst = rec && rec.streams.length > 1 ? rec.streams.reduce((a, x) => (x.leaked > a.leaked ? x : a)) : null}
             <div class="rh">
               <b>站位推荐</b>
-              <span class="seg goal">
+              <span
+                class="seg goal"
+                class:disabled={isAlphaArk}
+                title={isAlphaArk ? 'AlphaArk 模式下由模型决定站位目标，不支持手动切换' : undefined}
+              >
                 {#each GOALS as g (g.id)}
-                  <button class:on={goal === g.id} onclick={() => setGoal(g.id)} title={g.tip}>{g.label}</button>
+                  <button
+                    type="button"
+                    class:on={!isAlphaArk && goal === g.id}
+                    disabled={isAlphaArk}
+                    onclick={() => !isAlphaArk && setGoal(g.id)}
+                    title={isAlphaArk ? 'AlphaArk 模式下由模型决定站位目标，不支持手动切换' : g.tip}
+                  >{g.label}</button>
                 {/each}
               </span>
             </div>
             <div class="rh">
-              {#if isAlphaArk}<em class="mv">AlphaArk 推荐{moveN ? ` · 挪 ${moveN} 人` : ''}</em>
+              {#if field.planStale}<em class="stale">场上变了，等重新算</em>
+              {:else if isAlphaArk}<em class="mv">AlphaArk 推荐{moveN ? ` · 挪 ${moveN} 人` : ''}</em>
               {:else if pl.goal !== goal}<em class="stale">正在按「{GOALS.find((g) => g.id === goal)?.label}」重算…</em>
-              {:else if field.planStale}<em class="stale">场上变了，等重新算</em>
               {:else}<em class="mv">{moveN ? `游戏里要挪 ${moveN} 人` : '现在就是推荐站位'}</em>{/if}
               <span class="sp"></span>
               <button class="chip" class:on={showPlan} onclick={() => (showPlan = !showPlan)}><i></i>虚影</button>
@@ -735,6 +745,12 @@
     padding: 1px 8px;
     font-size: var(--fs-xs);
     color: var(--fg-3);
+  }
+  .seg.disabled {
+    opacity: 0.45;
+  }
+  .seg button:disabled {
+    cursor: not-allowed;
   }
   .seg button.on {
     background: var(--mint-tint);

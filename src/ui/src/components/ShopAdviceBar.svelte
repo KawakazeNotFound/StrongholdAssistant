@@ -23,6 +23,7 @@
   const REASONS: [string, string][] = [
     ['alphaArkUnavailable', 'AlphaArk 引擎不可用，请在设置里检查模型目录'],
     ['alphaArkError', 'AlphaArk 推理失败，请查看日志或重新切换引擎'],
+    ['model', '商店建议模型文件缺失或未就绪'],
     ['shopClosed', '展开游戏右下角商店后，将自动给出本步决策'],
     ['shopWaiting', '正在等待商店画面稳定…'],
     ['mode', '只在单人规程里给建议'],
@@ -58,6 +59,14 @@
     if (act.kind === 'sell') return `卖出${act.targetId ? ' ' + act.targetId : '干员'}`
     if (act.kind === 'field') return `上场${act.targetId ? ' ' + act.targetId : '干员'}`
     if (act.kind === 'bench') return `下场${act.targetId ? ' ' + act.targetId : '干员'}`
+    if (act.kind === 'equip') return `装备道具${act.targetId ? ' ' + act.targetId : ''}`
+    if (act.kind === 'link') return `建立连携${act.targetId ? ' ' + act.targetId : ''}`
+    if (act.kind === 'offer') {
+      const n = name(act.targetId) ?? act.targetId
+      return act.shopSlot !== null
+        ? `免费选第 ${act.shopSlot + 1} 格${n ? ' ' + n : ''}`
+        : `免费选择${n ? ' ' + n : '奖励'}`
+    }
     if (act.kind === 'end') return '结束回合'
     if (act.kind === 'buy') {
       const n = name(act.targetId)
@@ -68,7 +77,14 @@
   const share = $derived(a?.preference ? Math.round(a.preference.topShare * 100) : null)
   const alts = $derived(a?.status === 'ready' && a.candidates && a.candidates.length > 1 ? a.candidates.slice(1, 3) : [])
   const ADAPT_FAMILY: Record<string, string> = { bounty: '悬赏决策', supply: '道具补给', shop: '机密商店', tactic: '战术决策' }
+  const hasHardError = $derived(
+    a?.status === 'unavailable' &&
+      (a.missingInputs.includes('alphaArkUnavailable') ||
+        a.missingInputs.includes('alphaArkError') ||
+        a.missingInputs.includes('model')),
+  )
   const adaptTop = $derived.by(() => {
+    if (!app.settings.shopAdvice) return null
     const ad = app.match.adaptAdvice
     if (!ad || ad.status !== 'ok' || !ad.engine || !(ad.engine in ENGINE_BADGES)) return null
     const best = ad.cards.find((c) => c.rank === 1)
@@ -84,7 +100,7 @@
   })
 </script>
 
-{#if adaptTop && !act}
+{#if adaptTop && !act && !hasHardError}
   <div class="advice" title={`选项推荐来自 ${adaptTop.badge} 推理引擎，仅供参考`}>
     <div class="main">
       <Icon name="magic" size={13} />
@@ -101,7 +117,7 @@
       {#if act}
         <span class="k">建议</span>
         <b>{label}</b>
-        {#if engineBadge && field.plan?.goal === 'alphaark'}<span class="board-hint">站位已标在下方棋盘</span>{/if}
+        {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale}<span class="board-hint">站位已标在下方棋盘</span>{/if}
         {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
         {#if share !== null}<span class="p">把握 {share}%</span>{/if}
       {:else}

@@ -275,28 +275,52 @@
     { id: 'alphaark', label: 'AlphaArk 原版', available: false },
   ]
   let adviceEngines = $state<ShopAdviceEngineStatus[]>(DEFAULT_ADVICE_ENGINES)
+  let adviceError = $state('')
   let alphaArkDirDraft = $state('')
   $effect(() => {
     alphaArkDirDraft = app.settings.alphaArkModelsDir ?? ''
   })
+  const errMsg = (e: unknown) => (e instanceof Error ? e.message : String(e))
   const loadAdviceEngines = async () => {
-    try { adviceEngines = await api.getShopAdviceEngines() } catch { /* 保持旧状态 */ }
+    try {
+      adviceEngines = await api.getShopAdviceEngines()
+      adviceError = ''
+    } catch (e) {
+      adviceError = `读取引擎状态失败：${errMsg(e)}`
+    }
   }
   const setAdviceEngine = async (id: ShopAdviceEngineId) => {
     if (app.settings.shopAdviceEngine === id) return
+    const prev = app.settings.shopAdviceEngine
+    adviceError = ''
     app.settings.shopAdviceEngine = id
-    await app.saveSettings()
+    try {
+      await app.saveSettings()
+    } catch (e) {
+      app.settings.shopAdviceEngine = prev
+      adviceError = `切换建议引擎失败，已恢复：${errMsg(e)}`
+      return
+    }
     await loadAdviceEngines()
   }
   const commitAlphaArkDir = async (forceRefresh = false) => {
     const v = alphaArkDirDraft.trim()
     alphaArkDirDraft = v
-    if (v === (app.settings.alphaArkModelsDir ?? '')) {
+    const prev = app.settings.alphaArkModelsDir ?? ''
+    if (v === prev) {
       if (forceRefresh) await loadAdviceEngines()
       return
     }
+    adviceError = ''
     app.settings.alphaArkModelsDir = v
-    await app.saveSettings()
+    try {
+      await app.saveSettings()
+    } catch (e) {
+      app.settings.alphaArkModelsDir = prev
+      alphaArkDirDraft = prev
+      adviceError = `保存模型目录失败，已恢复：${errMsg(e)}`
+      return
+    }
     await loadAdviceEngines()
   }
   const adviceIsAlphaArk = $derived(app.settings.shopAdviceEngine !== 'garrison-sp3')
@@ -677,6 +701,7 @@
         {:else}
           <p class="note">按你正在追踪的阵容的核心盟约当本局目标，没追踪阵容时不给建议。模型来自 garrison-rl（作者 CarlosDJY），只按单人规程训练过，仅供参考。</p>
         {/if}
+        {#if adviceError}<p class="note bad">{adviceError}</p>{/if}
       {/if}
     </section>
 

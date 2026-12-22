@@ -177,7 +177,17 @@
 
 {#snippet body()}
   {#if !app.workbench}<UpdateBar />{/if}
-  {#if app.tab === 'match'}<ShopAdviceBar />{/if}
+  {#if app.tab === 'match'}
+    <svelte:boundary onerror={(e) => reportUiError('商店建议栏出错', e)}>
+      <ShopAdviceBar />
+      {#snippet failed(error, reset)}
+        <div class="crash advice-crash">
+          <span><b>商店建议栏出错了</b>：{error instanceof Error ? error.message : String(error)}</span>
+          <button onclick={reset}>重试</button>
+        </div>
+      {/snippet}
+    </svelte:boundary>
+  {/if}
   <div class="content" class:wb={app.workbench} class:lineup={app.tab === 'lineup'} class:docked={app.workbench && (!!app.detail || !!plaza.viewing || app.tab === 'codex')}>
     <main bind:this={scroller}>
       {#key app.tab}
@@ -377,6 +387,24 @@
   }
   .crash button:hover {
     box-shadow: inset 0 0 0 1px var(--fg-4);
+  }
+  .crash.advice-crash {
+    flex: none;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    margin: 6px 10px 0;
+    padding: 6px 10px;
+    font-size: var(--fs-sm);
+  }
+  .crash.advice-crash b {
+    font-size: var(--fs-sm);
+  }
+  .crash.advice-crash button {
+    flex: none;
+    height: 24px;
+    padding: 0 10px;
+    font-size: var(--fs-xs);
   }
   main {
     height: 100%;

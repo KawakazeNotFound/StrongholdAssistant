@@ -397,7 +397,7 @@ export interface AdaptAdvice {
   }[]
   assumptions: string[]
   /** 使用的推荐引擎 id（如 alphaark_alldiy）；缺省表示上游 adapt.json */
-  engine?: string | null
+  engine?: ShopAdviceEngineId | null
 }
 
 /**
@@ -803,8 +803,21 @@ export interface ShopAdviceEngineStatus {
   directory?: string
 }
 
+export type ShopAdviceActionKind =
+  | 'buy'
+  | 'refresh'
+  | 'upgrade'
+  | 'freeze'
+  | 'sell'
+  | 'field'
+  | 'bench'
+  | 'end'
+  | 'equip'
+  | 'link'
+  | 'offer'
+
 export interface ShopAdviceCandidate {
-  kind: string
+  kind: ShopAdviceActionKind
   label: string
   share: number
 }
@@ -817,7 +830,7 @@ export interface ShopAdvice {
   /** 使用默认值、依据不足或导致暂停的项目。 */
   missingInputs: string[]
   action: null | {
-    kind: 'buy' | 'refresh' | 'upgrade' | 'freeze' | 'sell' | 'field' | 'bench' | 'end' | 'equip' | 'link' | 'offer'
+    kind: ShopAdviceActionKind
     /** 买干员时为 MatchState 原始槽位 0～5 及商品 ID。 */
     shopSlot: number | null
     targetId: string | null
