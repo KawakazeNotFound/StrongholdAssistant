@@ -1,3 +1,4 @@
+using System.Text.Json;
 using ASPAssistant.Core.Services;
 
 namespace ASPAssistant.Tests.Services;
@@ -110,5 +111,74 @@ public sealed class CardNameMatcherTests
     public void Normalize_StripsMiddleDotsQuotesAndWhitespace()
     {
         Assert.Equal("打字机", CardNameMatcher.Normalize(" “打 · 字•机・” "));
+    }
+
+    private static string[] LoadRealCatalog()
+    {
+        string dataDir = Path.Combine(AppContext.BaseDirectory, "data");
+        using var opDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "operators.json")));
+        using var eqDoc = JsonDocument.Parse(File.ReadAllText(Path.Combine(dataDir, "equipment.json")));
+
+        var operators = opDoc.RootElement.GetProperty("operators").EnumerateArray()
+            .Select(e => e.GetProperty("name").GetString()!)
+            .ToArray();
+        var equipment = eqDoc.RootElement.GetProperty("equipment").EnumerateArray()
+            .Select(e => e.GetProperty("name").GetString()!)
+            .ToArray();
+
+        Assert.True(operators.Length >= 200, $"Expected full operators catalog, got {operators.Length}.");
+        Assert.True(equipment.Length >= 60, $"Expected full equipment catalog, got {equipment.Length}.");
+        return [.. operators, .. equipment];
+    }
+
+    [Fact]
+    public void RealCatalog_AllNamesMatchSelfExactly()
+    {
+        var catalog = LoadRealCatalog();
+        var matcher = new CardNameMatcher(catalog);
+
+        foreach (var name in catalog)
+        {
+            Assert.Equal(name, matcher.MatchSingleSlot(name));
+            Assert.Equal(name, matcher.MatchSingleSlot($"  {name}  "));
+        }
+    }
+
+    [Fact]
+    public void RealCatalog_HasZeroNormalizationOrFuzzyCollisions()
+    {
+        var catalog = LoadRealCatalog();
+        var normOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+        var strippedOwners = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        foreach (var name in catalog)
+        {
+            string norm = CardNameMatcher.Normalize(name);
+            Assert.NotEmpty(norm);
+            Assert.True(normOwners.TryAdd(norm, name),
+                $"Normalization collision: '{normOwners.GetValueOrDefault(norm)}' vs '{name}' -> '{norm}'");
+
+            string stripped = CardNameMatcher.StripSlotNoise(norm);
+            Assert.NotEmpty(stripped);
+            Assert.True(strippedOwners.TryAdd(stripped, name),
+                $"StripSlotNoise collision: '{strippedOwners.GetValueOrDefault(stripped)}' vs '{name}' -> '{stripped}'");
+        }
+
+        // Leave-one-out check: no distinct non-substring entry may be mis-matched via 1-char fuzzy matching.
+        foreach (var target in catalog)
+        {
+            string targetNorm = CardNameMatcher.Normalize(target);
+            var loo = new CardNameMatcher(catalog.Where(n => !string.Equals(n, target, StringComparison.Ordinal)));
+            string? hit = loo.MatchSingleSlot(target);
+            if (hit is null) continue;
+            string hitNorm = CardNameMatcher.Normalize(hit);
+            Assert.True(targetNorm.Contains(hitNorm, StringComparison.Ordinal),
+                $"Unexpected fuzzy cross-match: '{target}' matched '{hit}'");
+        }
+
+        // Known 1-edit sibling clusters must reject ambiguous typos instead of guessing a wrong item.
+        var fullMatcher = new CardNameMatcher(catalog);
+        Assert.Null(fullMatcher.MatchSingleSlot("天马之测"));
+        Assert.Null(fullMatcher.MatchSingleSlot("汲取者之测"));
     }
 }

@@ -41,7 +41,7 @@ public static class GameUiScale
                 break;
             }
         }
-        if (lefts.Count == 0) return 1;
+        if (lefts.Count < 3) return 1;
         lefts.Sort();
         return Math.Clamp((pixels.Width / 2.0 - lefts[lefts.Count / 2]) / (852 * scale), 1, 100.0 / 90);
     }
@@ -54,12 +54,14 @@ public static class GameUiScale
         // 沿卡身高度累加每列的竖边强度。
         int top = (int)(bitmap.Height - 280 * scale), bottom = (int)(bitmap.Height - 130 * scale);
         if (bottom <= top) return 1;
+        int sampledRows = 0;
         var bits = bitmap.LockBits(new(0, top, bitmap.Width, bottom - top), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
         try
         {
             var row = new byte[bitmap.Width * 4];
             for (int y = 0; y < bits.Height; y += 3)
             {
+                sampledRows++;
                 Marshal.Copy(bits.Scan0 + y * bits.Stride, row, 0, row.Length);
                 for (int x = delta; x < bitmap.Width - delta; x++)
                 {
@@ -70,9 +72,17 @@ public static class GameUiScale
             }
         }
         finally { bitmap.UnlockBits(bits); }
+        int left = (int)(bitmap.Width * .35), right = (int)(bitmap.Width * .86);
+        if (sampledRows == 0 || right <= left) return 1;
+        double edgeSum = 0;
+        for (int x = left; x < right; x++) edgeSum += edges[x];
+        double meanEdgePerRow = edgeSum / ((right - left) * (double)sampledRows);
+        // Reject blank or near-flat non-shop frames while allowing smooth synthetic card silhouettes.
+        if (meanEdgePerRow < 4.0) return 1;
+
         int pitch = (int)(220 * scale);
         double best = 0;
-        int left = (int)(bitmap.Width * .35), right = (int)(bitmap.Width * .86);
+        var scores = new List<double>();
         for (int p = (int)(218 * scale); p <= (int)(246 * scale); p++)
         {
             double score = 0;
@@ -86,10 +96,18 @@ public static class GameUiScale
                 }
             if (count == 0) continue;
             score /= count;
+            scores.Add(score);
             if (score <= best) continue;
             best = score;
             pitch = p;
         }
+        if (scores.Count < 5 || best <= 0) return 1;
+        double normBest = best / ((double)sampledRows * sampledRows);
+        // Require meaningful peak energy per row²; when sparse clean edges yield median == 0, do not reject the peak.
+        if (normBest < 400.0) return 1;
+        scores.Sort();
+        double median = scores[scores.Count / 2];
+        if (median > 0 && best < median * 1.12) return 1;
         return Math.Clamp(pitch / (220 * scale), 1, 100.0 / 90);
     }
 

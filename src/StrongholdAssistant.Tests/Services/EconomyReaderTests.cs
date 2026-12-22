@@ -328,6 +328,106 @@ public sealed class EconomyReaderTests(ASPAssistant.Tests.Services.EnemyRecognit
         Assert.Contains((108, 902, 64, 52), ocr.LineCalls);
     }
 
+    [Theory]
+    [InlineData("战斗中")]
+    [InlineData("作战开始")]
+    [InlineData("干员详情")]
+    [InlineData("回合99")]
+    public async Task MainScreenSkipsWideTopRetryOnExplicitNonRestOrInvalidHeader(string narrowText)
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 230, 97) => [new(narrowText, (650, 20, 120, 32))],
+                (614, 0, 480, 97) => [new("回合5", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadFieldAsync(frame, 1920, 1080, mainScreen: true);
+
+        Assert.Null(result.Round);
+        Assert.Contains((614, 0, 230, 97), ocr.RegionCalls);
+        Assert.DoesNotContain((614, 0, 480, 97), ocr.RegionCalls);
+    }
+
+    [Fact]
+    public async Task MainScreenFallsBackToWideTopWhenNarrowCropIsEmpty()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 230, 97) => [],
+                (614, 0, 480, 97) => [new("回合5", (880, 20, 80, 32)), new("休息一下", (970, 20, 100, 32))],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadFieldAsync(frame, 1920, 1080, mainScreen: true);
+
+        Assert.Equal(5, result.Round);
+        Assert.True(result.IsRest);
+        Assert.Contains((614, 0, 230, 97), ocr.RegionCalls);
+        Assert.Contains((614, 0, 480, 97), ocr.RegionCalls);
+    }
+
+    [Fact]
+    public async Task MoneyFallbackUsesTightRegionAndPicksCandidateNearestMoneyAnchor()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合3", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1770, 802, 88, 44) =>
+                [
+                    // Far-left noise digit (listed first) must lose to the candidate centered in moneyBox (1790, 807, 65, 38).
+                    new("9", (1765, 805, 16, 20)),
+                    new("14", (1800, 810, 44, 30)),
+                ],
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (1790, 807, 65, 38) => [],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(14, result.Money);
+        Assert.Contains((1770, 802, 88, 44), ocr.RegionCalls);
+    }
+
+    [Theory]
+    [InlineData("1234", 1800, 810, 48, 30)]
+    [InlineData("LV5", 1800, 810, 48, 30)]
+    [InlineData("7", 1740, 810, 20, 28)]
+    [InlineData("7", 1800, 770, 20, 24)]
+    public async Task MoneyFallbackRejectsInvalidTokensAndOutOfBoundsBoxes(string text, int x, int y, int w, int h)
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (rx, ry, rw, rh) => (rx, ry, rw, rh) switch
+            {
+                (614, 0, 480, 97) => [new("回合3", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1770, 802, 88, 44) => [new(text, (x, y, w, h))],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Null(result.Money);
+    }
+
     private static byte[] CreateBlankFrame(int width, int height, byte shade = 0)
     {
         using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
@@ -345,10 +445,14 @@ public sealed class EconomyReaderTests(ASPAssistant.Tests.Services.EnemyRecognit
     {
         public Func<int, int, int, int, IReadOnlyList<OcrTextResult>> OnRegion { get; init; } = (_, _, _, _) => [];
         public Func<int, int, int, int, IReadOnlyList<OcrTextResult>> OnLine { get; init; } = (_, _, _, _) => [];
+        public List<(int X, int Y, int W, int H)> RegionCalls { get; } = [];
         public List<(int X, int Y, int W, int H)> LineCalls { get; } = [];
 
         public Task<IReadOnlyList<OcrTextResult>> RecognizeRegionAsync(byte[] pngBytes, int x, int y, int width, int height)
-            => Task.FromResult(OnRegion(x, y, width, height));
+        {
+            RegionCalls.Add((x, y, width, height));
+            return Task.FromResult(OnRegion(x, y, width, height));
+        }
 
         public Task<IReadOnlyList<OcrTextResult>> RecognizeLineAsync(byte[] pngBytes, int x, int y, int width, int height)
         {

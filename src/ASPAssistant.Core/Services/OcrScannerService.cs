@@ -35,6 +35,9 @@ public class OcrScannerService : IDisposable
     private int _cacheVersion;
     private int _readVersion = -1;
     private ShopFrameFingerprint? _fingerprint;
+    private byte[]? _topBannerFingerprint;
+    private (int Width, int Height) _topBannerSize;
+    private readonly OcrRegionDefinition? _banConfirmRegion;
     private (int Width, int Height, GameShopTheme Theme) _frameKey;
     private string[] _trackedNames = [];
     private IReadOnlyList<ShopItem> _cachedItems = [];
@@ -140,6 +143,7 @@ public class OcrScannerService : IDisposable
         _ocrEngine = _trace;
         _themeDetector = new GameThemeDetector(_trace);
         _informationDetector = new InformationScreenDetector(_trace, ocrStrategy);
+        _banConfirmRegion = ocrStrategy.GetScanRegions().FirstOrDefault(r => r.Name == "BanConfirmText");
         _gameState = gameState;
         _getTrackedNames = getTrackedNames;
         _getAllOperators = getAllOperators;
@@ -386,6 +390,7 @@ public class OcrScannerService : IDisposable
             BoardFrameReady?.Invoke(null, null);
             PublishShopItems([], false, capturedAt);
             _fingerprint = null;
+            _topBannerFingerprint = null;
             return;
         }
         Task OtherTurn() => ObserveOtherTurn?.Invoke(screenshot, width, height) ?? Task.CompletedTask;
@@ -399,6 +404,7 @@ public class OcrScannerService : IDisposable
         {
             _combatRound = null;
             _fingerprint = null;
+            _topBannerFingerprint = null;
             _shopReader.ClearFrame();
             BoardMainScreenVisible = BoardDetailVisible = BoardPromoVisible = false;
             _boardSurfacePixels = null;
@@ -441,6 +447,7 @@ public class OcrScannerService : IDisposable
                 {
                     _frameKey = key;
                     _fingerprint = null;
+                    _topBannerFingerprint = null;
                     var combatTheme = await _themeDetector.ReadAsync(screenshot, bitmap);
                     if (_themeTracker.Observe(combatTheme)) ThemeDetected?.Invoke(combatTheme!);
                 }
@@ -461,17 +468,36 @@ public class OcrScannerService : IDisposable
         // 开局完整页可能只停一帧，先于棋盘遮挡判定。
         var informationClock = Stopwatch.StartNew();
         bool checkOpening = !hasRoundBadge || _banScreenActive || _informationState.IsConsumed || AwaitingDetail();
+        byte[]? topBanner = null;
         if (checkOpening && _informationState.IsConsumed && !_banScreenActive && !AwaitingDetail()
             && BoardShopVisible && _lastEconomy is { IsRest: true, Round: >= 1 } && _fingerprint is { } knownShop)
         {
-            // Reuse shop fingerprint (~0.7 ms) to skip DetectBanScreenAsync (~550 ms) while open shop cards stay on screen.
+            // Reuse both shop name strip and top info/ban banner fingerprints (~0.8 ms) to skip
+            // DetectBanScreenAsync (~550 ms) while neither the shop nor the top banner has changed.
             var fpClock = Stopwatch.StartNew();
             fingerprint ??= ShopFrameFingerprint.Read(bitmap, theme);
+            topBanner = SampleTopBannerFingerprint(bitmap);
             fingerprintMs += fpClock.Elapsed.TotalMilliseconds;
-            if (ShopFrameFingerprint.SameNames(knownShop.Names, fingerprint.Names))
+            bool sameShop = ShopFrameFingerprint.SameNames(knownShop.Names, fingerprint.Names);
+            bool sameTop = topBanner is not null && _topBannerFingerprint is { } knownTop
+                && _topBannerSize == (width, height)
+                && SameTopBanner(knownTop, topBanner);
+            if (sameShop && sameTop)
                 checkOpening = false;
         }
         bool opening = checkOpening && await DetectBanScreenAsync(screenshot, width, height, bitmap);
+        if (checkOpening)
+        {
+            if (!opening && topBanner is not null)
+            {
+                _topBannerFingerprint = topBanner;
+                _topBannerSize = (width, height);
+            }
+            else
+            {
+                _topBannerFingerprint = null;
+            }
+        }
         double informationMs = informationClock.Elapsed.TotalMilliseconds;
         FieldRecognitionTiming.Active?.Record("information", informationMs);
         if (opening || _pauseBanScreenDetection)
@@ -672,6 +698,57 @@ public class OcrScannerService : IDisposable
 
     public DateTimeOffset ChangedShopCapturedAt { get; private set; }
     public bool RemovingChangedShopItems { get; private set; }
+
+    private const int TopBannerCols = 16;
+    private const int BanBannerRows = 6;
+    private const int HeaderBannerRows = 4;
+    private const int BanBannerBytes = TopBannerCols * BanBannerRows * 3;
+    private const int HeaderBannerBytes = TopBannerCols * HeaderBannerRows * 3;
+
+    private byte[]? SampleTopBannerFingerprint(Bitmap bitmap)
+    {
+        if (_banConfirmRegion is not { } banRegion) return null;
+        int width = bitmap.Width, height = bitmap.Height;
+        var pixels = new byte[BanBannerBytes + HeaderBannerBytes];
+        int index = 0;
+
+        SampleBand(banRegion.XPercent, banRegion.YPercent, banRegion.WidthPercent, banRegion.HeightPercent, BanBannerRows);
+        // Covers InformationScreenDetector's upper core header band so top popups/modals cannot evade detection.
+        SampleBand(0.02, 0.13, 0.70, 0.13, HeaderBannerRows);
+        return pixels;
+
+        void SampleBand(double xPct, double yPct, double wPct, double hPct, int rows)
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int y = Math.Clamp((int)((yPct + (row + 0.5) * hPct / rows) * height), 0, height - 1);
+                for (int col = 0; col < TopBannerCols; col++)
+                {
+                    int x = Math.Clamp((int)((xPct + (col + 0.5) * wPct / TopBannerCols) * width), 0, width - 1);
+                    var c = bitmap.GetPixel(x, y);
+                    pixels[index++] = c.R;
+                    pixels[index++] = c.G;
+                    pixels[index++] = c.B;
+                }
+            }
+        }
+    }
+
+    private static bool SameTopBanner(byte[] previous, byte[] current)
+    {
+        if (previous.Length != current.Length || previous.Length != BanBannerBytes + HeaderBannerBytes)
+            return false;
+        return AverageDiff(0, BanBannerBytes) < 4.0
+            && AverageDiff(BanBannerBytes, HeaderBannerBytes) < 4.0;
+
+        double AverageDiff(int offset, int length)
+        {
+            long sum = 0;
+            for (int i = offset; i < offset + length; i++)
+                sum += Math.Abs(previous[i] - current[i]);
+            return (double)sum / length;
+        }
+    }
 
     private async Task ReadBoardSurfaceAsync(byte[] frame, Bitmap image)
     {

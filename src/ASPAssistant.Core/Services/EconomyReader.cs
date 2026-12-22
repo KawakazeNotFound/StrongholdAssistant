@@ -92,9 +92,13 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             round = Number(roundText);
             if (round is < 1 or > 20) round = null;
         }
+        bool skipWideRetry = false;
         if (mainScreen == true)
+        {
             await ParseTopAsync((int)(width * .12));
-        if (round is null)
+            skipWideRetry = round is null && ShouldSkipWideTopRetry(heading, roundText, top.Count > 0);
+        }
+        if (round is null && !skipWideRetry)
             await ParseTopAsync((int)(width * .25));
         RoundRawText = string.Join(" | ", top.Select(t => t.Text)) + $"; digits={roundText}";
         // 动画标牌会让顶部文字漏检；只用本帧就绪控件补证，不沿用上一帧阶段。
@@ -110,13 +114,10 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             : Number(string.Concat((await Read(moneyBox.X, moneyBox.Y, moneyBox.Width, moneyBox.Height, true)).Select(t => t.Text)));
         if (theme != GameShopTheme.Closure && money is null && isRest)
         {
-            // 720p / 移动端缩放下资金左位数字可能被主框裁掉或贴着棱形图标；仅在失败时放宽重读一次。
-            var fallback = await Read(width - (int)(175 * scale), height - (int)(280 * scale),
-                (int)(115 * scale), (int)(44 * scale), false);
-            var fallbackText = string.Join(" ", fallback.Select(t => t.Text));
-            var match = Regex.Match(fallbackText, @"\b(\d{1,3})\b");
-            if (match.Success && int.TryParse(match.Groups[1].Value, out int parsed))
-                money = parsed;
+            // 720p / 移动端缩放下资金左位数字可能被主框裁掉或贴着棱形图标；仅在失败时放宽窄距重读一次并按资金锚点筛选。
+            var fallback = await Read(width - (int)(150 * scale), height - (int)(278 * scale),
+                (int)(88 * scale), (int)(44 * scale), false);
+            money = PickMoneyFallback(fallback, moneyBox, scale);
         }
         // 卡面动画也在底部大框里。已有定位时只核对标签和按钮，等级、价格仍各读本帧。
         if (_labelBounds.IsEmpty || !_labelPixels.Unchanged(bitmap, _labelBounds))
@@ -345,6 +346,65 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
         "VI" or "Ⅵ" => 6,
         _ => null,
     };
+
+    private static bool ShouldSkipWideTopRetry(string heading, string roundText, bool hasTopText)
+    {
+        string compactHeading = string.Concat(heading.Where(c => !char.IsWhiteSpace(c)));
+        if (compactHeading.Contains("作战", StringComparison.Ordinal)
+            || compactHeading.Contains("战斗", StringComparison.Ordinal))
+            return true;
+        string compactRound = NormalizeCircledDigits(roundText.Trim());
+        if (Regex.IsMatch(compactRound, @"^\d+$") && Number(compactRound) is null or < 1 or > 20)
+            return true;
+        if (!hasTopText || compactHeading.Length == 0)
+            return false;
+        bool hasRoundOrRestCue = compactHeading.Contains('回')
+            || compactHeading.Contains('合')
+            || compactHeading.Contains('休')
+            || compactHeading.Contains('息')
+            || compactHeading.Contains('整')
+            || compactHeading.Contains('?')
+            || compactHeading.Contains('？')
+            || compactHeading.Contains('﹖')
+            || compactHeading.Any(char.IsDigit);
+        return !hasRoundOrRestCue;
+    }
+
+    private static int? PickMoneyFallback(IReadOnlyList<OcrTextResult> results, Rectangle moneyBox, double scale)
+    {
+        double anchorX = moneyBox.X + moneyBox.Width / 2.0;
+        double anchorY = moneyBox.Y + moneyBox.Height / 2.0;
+        double minCenterX = moneyBox.Left - 24 * scale;
+        double maxCenterX = moneyBox.Right + 8 * scale;
+        double minCenterY = moneyBox.Top - 8 * scale;
+        double maxCenterY = moneyBox.Bottom + 8 * scale;
+
+        int? bestValue = null;
+        double bestDistanceSq = double.MaxValue;
+        foreach (var item in results)
+        {
+            if (item.Box.W <= 0 || item.Box.H <= 0) continue;
+            double cx = item.Box.X + item.Box.W / 2.0;
+            double cy = item.Box.Y + item.Box.H / 2.0;
+            if (cx < minCenterX || cx > maxCenterX || cy < minCenterY || cy > maxCenterY)
+                continue;
+
+            string normalized = NormalizeCircledDigits(item.Text.Trim());
+            var match = Regex.Match(normalized, @"^[^\p{L}\d]{0,2}(\d{1,3})[^\p{L}\d]{0,2}$");
+            if (!match.Success || !int.TryParse(match.Groups[1].Value, out int parsed))
+                continue;
+
+            double dx = cx - anchorX;
+            double dy = cy - anchorY;
+            double distanceSq = dx * dx + dy * dy;
+            if (distanceSq < bestDistanceSq)
+            {
+                bestDistanceSq = distanceSq;
+                bestValue = parsed;
+            }
+        }
+        return bestValue;
+    }
 
     internal static int? Number(string text)
     {

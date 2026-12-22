@@ -10,6 +10,19 @@ public sealed class CardNameMatcher
     private static readonly char[] IgnoredPunctuation = ['·', '•', '・', '"', '“', '”'];
     private static readonly char[] SlotNoiseChars =
         ['M', 'X', '入', 'λ', '×', '△', '□', '◇', '|', '/', '\\', '-', '_', '.', ','];
+    private static readonly (string From, string To)[] OcrGlyphCorrections =
+    [
+        ("傑", "杰"),
+        ("奧", "奥"),
+        ("薩", "萨"),
+        ("異", "异"),
+        ("卫成推荐信", "卫戍推荐信"),
+        ("野繫", "野鬃"),
+        ("野紫", "野鬃"),
+        ("云边", "云迹"),
+        ("斯卡菜", "斯卡蒂"),
+        ("复泰", "复奏"),
+    ];
 
     private readonly Dictionary<string, string> _exact = new(StringComparer.Ordinal);
     private readonly Entry[] _byLengthDesc;
@@ -42,17 +55,10 @@ public sealed class CardNameMatcher
                 continue;
             sb.Append(c);
         }
-        return sb.ToString()
-            .Replace("傑", "杰", StringComparison.Ordinal)
-            .Replace("奧", "奥", StringComparison.Ordinal)
-            .Replace("薩", "萨", StringComparison.Ordinal)
-            .Replace("異", "异", StringComparison.Ordinal)
-            .Replace("卫成推荐信", "卫戍推荐信", StringComparison.Ordinal)
-            .Replace("野繫", "野鬃", StringComparison.Ordinal)
-            .Replace("野紫", "野鬃", StringComparison.Ordinal)
-            .Replace("云边", "云迹", StringComparison.Ordinal)
-            .Replace("斯卡菜", "斯卡蒂", StringComparison.Ordinal)
-            .Replace("复泰", "复奏", StringComparison.Ordinal);
+        string result = sb.ToString();
+        foreach (var (from, to) in OcrGlyphCorrections)
+            result = result.Replace(from, to, StringComparison.Ordinal);
+        return result;
     }
 
     public static string StripSlotNoise(string normalized)

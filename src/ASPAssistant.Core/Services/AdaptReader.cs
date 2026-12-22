@@ -17,22 +17,30 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             e.GetProperty("text").GetString()!, e.GetProperty("grade").Deserialize<int?>() ?? Math.Clamp(e.GetProperty("coin").GetInt32(), 1, 3),
             e.GetProperty("enemyName").GetString())).ToArray();
 
+    private const int MinTitleFallbackLength = 3;
+    private const int MaxTitleFallbackExtraChars = 4;
+
     private static readonly (string Text, string Family)[] TitleFamilies =
         [("悬赏决策", "bounty"), ("道具补给", "supply"), ("机密商店", "shop"), ("战术决策", "tactic")];
 
     public static bool TitleVisible(System.Drawing.Bitmap frame)
     {
         double s = Math.Min(frame.Width / 1920d, frame.Height / 1080d);
-        int count = 0, dark = 0;
-        for (int y = 42; y < 118; y += 8)
-            for (int x = 220; x < 560; x += 10)
+        int total = 0, count = 0, dark = 0, cyanCols = 0;
+        for (int x = 220; x < 560; x += 10)
+        {
+            bool colHasCyan = false;
+            for (int y = 42; y < 118; y += 8)
             {
+                total++;
                 var p = frame.GetPixel((int)(x * s), (int)(y * s));
                 // Closure 标题为亮青色 (RGB ~7,209,255)，Terminal 标题为亮薄荷青 (RGB ~27,255,191)。
-                if (p.G > 125 && p.B > 80 && p.G - p.R > 40) count++;
+                if (p.G > 125 && p.B > 80 && p.G - p.R > 40) { count++; colHasCyan = true; }
                 if (p.G < 65 && p.R < 65 && p.B < 65) dark++;
             }
-        return count >= 18 && dark >= 55;
+            if (colHasCyan) cyanCols++;
+        }
+        return count >= 18 && dark >= 100 && cyanCols >= 12 && count <= total * 2 / 3;
     }
 
     private static string Series(string name) => name.TrimEnd('I', '!', '1', '|');
@@ -73,7 +81,10 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             foreach (var line in ordered)
             {
                 string norm = Normalize(line.Text);
-                var contained = TitleFamilies.FirstOrDefault(t => norm.Contains(t.Text, StringComparison.Ordinal));
+                if (norm.Length < MinTitleFallbackLength) continue;
+                var contained = TitleFamilies.FirstOrDefault(t =>
+                    norm.Length <= t.Text.Length + MaxTitleFallbackExtraChars
+                    && norm.Contains(t.Text, StringComparison.Ordinal));
                 if (contained.Family is not null) { title = line; family = contained.Family; break; }
             }
         }
