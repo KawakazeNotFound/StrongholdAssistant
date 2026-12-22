@@ -75,6 +75,46 @@ public sealed class ControlRunnerTests : IDisposable
         Assert.Equal(new[] { "failed", "cancelled" }, job.Steps.Select(s => s.State));
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    public async Task AmbiguousReceiptStopsBeforeNextInput(bool fast, bool captureRejected)
+    {
+        _compiler.Failure = "unknown";
+        if (fast)
+        {
+            _runner.Start("auto", "auto", "auto", [new RefreshAction(), new RefreshAction()],
+                (_, _) =>
+                {
+                    using var stream = new MemoryStream(_images[0]);
+                    using var image = System.Drawing.Image.FromStream(stream);
+                    return Task.FromResult(new ControlFrame(_images[0], image.Width, image.Height, null, null, false));
+                }, () => _input, new ControlRunOptions(FastPlacement: true), _compiler.Compile,
+                fastVerify: (_, _, _, _, _) => captureRejected
+                    ? throw new ControlScreenException("本次未取得有效棋盘")
+                    : Task.FromResult<bool?>(null));
+        }
+        else Start("auto");
+        await _runner.Completion;
+        Assert.Equal(1, _input.Count);
+        Assert.Equal("verify", _runner.Current!.Reason);
+        Assert.Null(_runner.Current.Steps[0].Verified);
+        Assert.Equal(new[] { "failed", "cancelled" }, _runner.Current.Steps.Select(step => step.State));
+    }
+
+    [Theory]
+    [InlineData(7, 6, 0, 1, 0, true, false)]
+    [InlineData(7, 7, 0, 1, 0, false, true)]
+    [InlineData(7, 7, 0, 1, 1, false, false)]
+    [InlineData(7, 5, 2, 0, 0, true, true)]
+    [InlineData(7, 7, 2, 0, 0, true, false)]
+    [InlineData(7, null, 2, 0, 0, true, null)]
+    public void RefreshRequiresObservedPayment(int before, int? after, int fee, int free, int remaining, bool changed, bool? expected)
+    {
+        Assert.Equal(expected, ActionCompiler.VerifyRefresh(before, after, fee, free, remaining, changed));
+    }
+
     [Fact]
     public async Task StopReleasesDrag()
     {
@@ -136,7 +176,10 @@ public sealed class ControlRunnerTests : IDisposable
         public CompileResult Compile(GameAction action, ControlFrame now) => Failure == "mismatch"
             ? new(null, Failure, "目标变化") : new(new(action, "刷新", [Step], 0), null, null);
         public VerifyResult Verify(GameAction action, ControlFrame before, ControlFrame after)
-        { Checks++; return new(Failure != "verify", null); }
+        {
+            Checks++;
+            return new(Failure == "unknown" ? null : Failure != "verify", null);
+        }
     }
 
     private sealed class Input : IGameInput

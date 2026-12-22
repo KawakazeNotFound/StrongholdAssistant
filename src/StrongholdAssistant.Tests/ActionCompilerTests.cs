@@ -151,6 +151,73 @@ public class ActionCompilerTests(EnemyRecognitionFixture fixture)
     }
 
     [Theory]
+    [InlineData("shop-terminal-tier4-frozen-gray.png", GameShopTheme.Terminal)]
+    [InlineData("shop-terminal-frozen-1610.png", GameShopTheme.Terminal)]
+    [InlineData("shop-frontier-tier2-frozen-gray.png", GameShopTheme.Ursus)]
+    public void FreezeReceiptRejectsMaskedControls(string name, GameShopTheme theme)
+    {
+        var before = Sample(Path.Combine("live398", "29.jpg")) with { State = new MatchState() };
+        using var compiler = new ActionCompiler(fixture.Engine, Data) { ConfirmedTheme = () => theme };
+        Assert.NotEqual(true, compiler.VerifyObservedAction(new FreezeAction(true), before, Sample(name)).Ok);
+    }
+
+    [Fact]
+    public void FreezeReceiptReadsActualButtonInsteadOfCachedState()
+    {
+        var before = Sample(Path.Combine("live398", "29.jpg")) with
+        {
+            State = new MatchState { Frozen = MatchFact<bool?>.Of(false) }
+        };
+        var after = Sample(Path.Combine("live398", "30.jpg")) with { State = before.State };
+        using var compiler = new ActionCompiler(fixture.Engine, Data) { ConfirmedTheme = () => GameShopTheme.Closure };
+        Assert.True(compiler.VerifyObservedAction(new FreezeAction(true), before, after).Ok);
+        Assert.False(compiler.VerifyObservedAction(new FreezeAction(false), before, after).Ok);
+        Assert.False(compiler.VerifyObservedAction(new FreezeAction(true), before, before).Ok);
+    }
+
+    [Theory]
+    [InlineData("05", "06", 3)]
+    [InlineData("06", "07", 4)]
+    [InlineData("11", "12", null)]
+    [InlineData("14", "15", null)]
+    public async Task FastReceiptUsesRealShopTransitions(string first, string second, int? slot)
+    {
+        var before = Sample(Path.Combine("live398", first + ".jpg"));
+        var after = Sample(Path.Combine("live398", second + ".jpg"));
+        var economy = await new EconomyReader(fixture.Engine, GameShopTheme.Closure)
+            .ReadAsync(before.Image, before.Width, before.Height);
+        var state = new MatchState
+        {
+            Round = MatchFact<int?>.Of(economy.Round),
+            Level = MatchFact<int?>.Of(economy.Level),
+            Money = MatchFact<int?>.Of(economy.Money),
+            RefreshCost = MatchFact<int?>.Of(economy.RefreshCost),
+            UpgradeCost = MatchFact<int?>.Of(economy.UpgradeCost)
+        };
+        var truth = File.ReadLines(Path.Combine(AppContext.BaseDirectory, "TestData", "live398", "truth.tsv"))
+            .Select(row => row.Split('\t')).Single(row => row[0] == first);
+        var labels = truth[8].Split(' ');
+        for (int index = 0; index < labels.Length; index++)
+        {
+            if (labels[index] == "-") continue;
+            var label = System.Text.RegularExpressions.Regex.Match(labels[index], @"^(.+?)(\d+)$");
+            Assert.True(label.Success);
+            state.Shop[index] = new MatchCard
+            {
+                Card = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of(label.Groups[1].Value) }),
+                Price = MatchFact<int?>.Of(int.Parse(label.Groups[2].Value))
+            };
+        }
+        before = before with { State = state };
+        GameAction action = slot is int position ? new BuyAction(position, state.Shop[position].Card.Value!.Name.Value)
+            : first == "11" ? new RefreshAction() : new UpgradeAction();
+        using var compiler = new ActionCompiler(fixture.Engine, Data) { ConfirmedTheme = () => GameShopTheme.Closure };
+        var receipt = compiler.VerifyObservedAction(action, before, after);
+        Assert.True(receipt.Ok, receipt.Problem);
+        Assert.NotEqual(true, compiler.VerifyObservedAction(action, before, before).Ok);
+    }
+
+    [Theory]
     [InlineData("buy")]
     [InlineData("move")]
     [InlineData("refresh")]

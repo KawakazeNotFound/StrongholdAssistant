@@ -174,6 +174,19 @@ public class OcrScannerService : IDisposable
     public Func<byte[], int, int, Task<bool>>? ObserveAdaptFrameAsync { get; set; }
     public Action? HudObscured { get; set; }
     public Func<byte[], int, int, EconomyReading?, double, Task>? ObserveMatchFrameAsync { get; set; }
+    /// <summary>执行自动操作或收放商店期间暂停后台周期扫描，避免与操作流程争抢单线程 OCR 锁。</summary>
+    public Func<bool>? PauseBackgroundScan { get; set; }
+
+    public void RequestImmediateScan()
+    {
+        if (_disposed) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(30).ConfigureAwait(false);
+            if (!_disposed && PauseBackgroundScan?.Invoke() != true)
+                OnScanTick(null, null!);
+        });
+    }
 
     // 敌人面板是悬停弹出的，只停 1～2 秒，而一轮扫描要 2～3 秒：主扫描忙时探针每 300 ms 只截面板那一小块看一眼，
     // 在就截整图存着（最多一张，下一轮读一次就丢）；本轮截图本身是面板时只读敌人，并很快再截一张。
@@ -253,6 +266,14 @@ public class OcrScannerService : IDisposable
         using var bitmap = new System.Drawing.Bitmap(stream);
         double uiScale = GameUiScale.Shop(bitmap);
         bool visible = ShopLayout.HasCards(bitmap, uiScale, _shopReader.Theme);
+        if (!visible)
+        {
+            // 商店全部售罄时卡身检测可能为 false，再复核右下角「收起」文字避免误把展开空店当收起。
+            var (cx, cy, cw, ch) = Control.ActionCompiler.ShopCollapseLabelRegion(width, height);
+            var collapseLines = await _ocrEngine.RecognizeRegionAsync(frame, cx, cy, cw, ch);
+            if (string.Concat(collapseLines.Select(l => l.Text.Replace(" ", ""))).Contains("收起"))
+                visible = true;
+        }
         var cards = visible ? Enumerable.Range(0, 6).Select(slot =>
         {
             var r = ShopLayout.Card(slot, width, height, uiScale, _shopReader.Theme);
@@ -299,8 +320,8 @@ public class OcrScannerService : IDisposable
     private async void OnScanTick(object? sender, ElapsedEventArgs e)
     {
         if (_pauseBanScreenDetection) return;
-        // 已排队的手动请求先取新帧，避免被下一轮定时扫描抢占。
-        if (ManualWaiting) return;
+        // 已排队的手动请求或自动操作执行中跳过周期扫描，避免抢占单线程 OCR 锁。
+        if (ManualWaiting || PauseBackgroundScan?.Invoke() == true) return;
         // Skip if a previous scan is still running.
         if (!_scanGate.Wait(0))
             return;
@@ -419,9 +440,10 @@ public class OcrScannerService : IDisposable
         }
         var previousRound = _combatRound;
         _combatRound = ScanHudPixels.CombatRound(bitmap, out bool hasRoundBadge);
+        bool combatCountdown = _combatRound is null && ScanHudPixels.HasCombatCountdown(bitmap);
         bool phaseChecked = false;
         bool knownCombat = key == _frameKey && _economyReader is not null && _lastEconomy is { Round: not null, IsRest: false };
-        bool checkCombat = !panel && (knownCombat || _combatRound is not null) && !_banScreenActive && !_informationState.IsConsumed && !AwaitingDetail()
+        bool checkCombat = !panel && (knownCombat || _combatRound is not null || combatCountdown) && !_banScreenActive && !_informationState.IsConsumed && !AwaitingDetail()
             && !_themeTracker.AwaitingConfirmation && !BoardShopVisible;
         var fieldSurface = checkCombat && ObserveFieldAsync is not null ? FieldReader.InspectSurface(bitmap) : default;
         if (checkCombat && !fieldSurface.Obscured && !fieldSurface.Detail && !fieldSurface.ConfirmationCandidate)
