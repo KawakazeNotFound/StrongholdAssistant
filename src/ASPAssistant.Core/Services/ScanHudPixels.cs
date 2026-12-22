@@ -43,6 +43,42 @@ internal static class ScanHudPixels
         return hasRoundBadge && gold >= 35 ? glyph : null;
     }
 
+    /// <summary>
+    /// 战斗状态视觉判定（兼容 UI90/UI100）：同时检测右上角青绿色倒计时条（COUNTDOWN）与顶部居中金色敌人数图标。
+    /// 休整期画面两项命中率均低于 0.7% / 0.0%，战斗期实测 11.4% / 3.8%，零额外 OCR。
+    /// </summary>
+    internal static bool HasCombatCountdown(Bitmap image)
+    {
+        if (image.Width < 320 || image.Height < 180) return false;
+        int cyanHits = 0, cyanTotal = 0;
+        int rx0 = (int)(image.Width * 0.84), rx1 = (int)(image.Width * 0.97);
+        int ry0 = (int)(image.Height * 0.02), ry1 = (int)(image.Height * 0.16);
+        int stepX = Math.Max(2, (rx1 - rx0) / 26);
+        int stepY = Math.Max(2, (ry1 - ry0) / 26);
+        for (int y = ry0; y <= ry1 && y < image.Height; y += stepY)
+            for (int x = rx0; x <= rx1 && x < image.Width; x += stepX)
+            {
+                var c = image.GetPixel(x, y);
+                cyanTotal++;
+                if (c.G > 135 && c.B > 95 && c.G - c.R > 55) cyanHits++;
+            }
+        if (cyanTotal == 0 || cyanHits * 100 < cyanTotal * 4) return false;
+
+        int goldHits = 0, goldTotal = 0;
+        int gx0 = (int)(image.Width * 0.43), gx1 = (int)(image.Width * 0.52);
+        int gy0 = 0, gy1 = (int)(image.Height * 0.09);
+        int gStepX = Math.Max(2, (gx1 - gx0) / 18);
+        int gStepY = Math.Max(2, (gy1 - gy0) / 18);
+        for (int y = gy0; y <= gy1 && y < image.Height; y += gStepY)
+            for (int x = gx0; x <= gx1 && x < image.Width; x += gStepX)
+            {
+                var c = image.GetPixel(x, y);
+                goldTotal++;
+                if (c.R > 150 && c.G > 90 && c.B < c.G * 0.65 && c.R >= c.G) goldHits++;
+            }
+        return goldTotal > 0 && goldHits * 200 >= goldTotal * 3;
+    }
+
     internal static bool SameRound(byte[] current, byte[] previous)
     {
         int changes = 0;

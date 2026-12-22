@@ -102,8 +102,10 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             await ParseTopAsync((int)(width * .25));
         RoundRawText = string.Join(" | ", top.Select(t => t.Text)) + $"; digits={roundText}";
         // 动画标牌会让顶部文字漏检；只用本帧就绪控件补证，不沿用上一帧阶段。
-        bool isRest = heading.Contains("休息") || heading.Contains("休整")
-            || (mainScreen ?? await new BoardSurfaceReader(ocr).IsMainScreenAsync(png, width, height));
+        // 战斗顶栏显示「击杀/总数」（如 54/55）或右上角青绿倒计时条，明确判定为非休整期。
+        bool combatBanner = Regex.IsMatch(heading, @"\d+/\d+") || ScanHudPixels.HasCombatCountdown(bitmap);
+        bool isRest = !combatBanner && (heading.Contains("休息") || heading.Contains("休整")
+            || (mainScreen ?? await new BoardSurfaceReader(ocr).IsMainScreenAsync(png, width, height)));
         bool isFinalRound = isRest && Regex.IsMatch(roundText.Trim(), @"^[?？﹖](\s*[?？﹖])?$");
         if (!readUpgrade) return new(round, null, null, null, isRest) { IsFinalRound = isFinalRound };
         var moneyBox = new Rectangle((int)(width - 130 * scale), (int)(height - 273 * scale),
@@ -150,10 +152,10 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             _labelBounds = Rectangle.Empty;
             if (_levelLabel is { } anchor)
             {
-                int centerX = anchor.Box.X + anchor.Box.W / 2;
+                int pad = Math.Max(4, (int)(6 * scale));
                 _labelBounds = Rectangle.Intersect(new(0, 0, width, height),
-                    Rectangle.FromLTRB(centerX - (int)(70 * scale), anchor.Box.Y,
-                        centerX + (int)(70 * scale), height));
+                    new Rectangle(anchor.Box.X - pad, anchor.Box.Y - pad,
+                        anchor.Box.W + pad * 2, anchor.Box.H + pad * 2));
                 _labelPixels.Unchanged(bitmap, _labelBounds);
             }
         }
@@ -166,18 +168,41 @@ public sealed class EconomyReader(IOcrEngine ocr, GameShopTheme theme = GameShop
             var controls = await Read((int)(width - 475 * scale), (int)(height - 525 * scale),
                 (int)(475 * scale), (int)(235 * scale));
             var labels = controls.Select(t => t.Text.Replace(" ", "")).ToArray();
-            var deploy = Regex.Match(string.Concat(labels), @"剩余可放置角色[：:]?(\d+)");
-            if (deploy.Success) remaining = Number(deploy.Groups[1].Value);
-            if (remaining is < 0 or > 12) remaining = null;
-            if (remaining is null)
+            // 仅从「可放置角色」所在文本框或同一水平行紧右侧提取剩余部署数，禁止跨框拼接下方刷新按钮费用。
+            var deployLabel = controls.FirstOrDefault(t =>
             {
-                var deployLabel = controls.FirstOrDefault(t =>
+                string compact = t.Text.Replace(" ", "");
+                return compact.Contains("剩余可放置角色", StringComparison.Ordinal)
+                    || compact.Contains("可放置角色", StringComparison.Ordinal);
+            });
+            if (deployLabel is not null)
+            {
+                var selfMatch = Regex.Match(deployLabel.Text.Replace(" ", ""), @"可放置角色[：:]?(\d+)");
+                if (selfMatch.Success) remaining = Number(selfMatch.Groups[1].Value);
+                if (remaining is < 0 or > 12) remaining = null;
+                if (remaining is null)
                 {
-                    string compact = t.Text.Replace(" ", "");
-                    return compact.Contains("剩余可放置角色", StringComparison.Ordinal)
-                        || compact.Contains("可放置角色", StringComparison.Ordinal);
-                });
-                if (deployLabel is not null)
+                    int labelMidY = deployLabel.Box.Y + deployLabel.Box.H / 2;
+                    int labelRight = deployLabel.Box.X + deployLabel.Box.W;
+                    var inlineDigit = controls
+                        .Where(t => !ReferenceEquals(t, deployLabel))
+                        .Where(t =>
+                        {
+                            int midY = t.Box.Y + t.Box.H / 2;
+                            return Math.Abs(midY - labelMidY) <= Math.Max(deployLabel.Box.H, t.Box.H)
+                                && t.Box.X >= labelRight - (int)(8 * scale)
+                                && t.Box.X - labelRight <= (int)(72 * scale);
+                        })
+                        .OrderBy(t => t.Box.X)
+                        .Select(t => Regex.Match(t.Text.Replace(" ", ""), @"^(\d{1,2})$"))
+                        .FirstOrDefault(m => m.Success);
+                    if (inlineDigit is not null)
+                    {
+                        remaining = Number(inlineDigit.Groups[1].Value);
+                        if (remaining is < 0 or > 12) remaining = null;
+                    }
+                }
+                if (remaining is null)
                 {
                     int dx = Math.Clamp(deployLabel.Box.X + deployLabel.Box.W, 0, width);
                     int dy = Math.Clamp(deployLabel.Box.Y - (int)(4 * scale), 0, height);

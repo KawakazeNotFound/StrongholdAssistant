@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace ASPAssistant.Core.Services;
@@ -6,9 +8,78 @@ namespace ASPAssistant.Core.Services;
 /// <summary>圆内头像相关性匹配，以及选定策略页的名称读取。</summary>
 public sealed class MatchStrategyReader(IOcrEngine ocr, string dataDirectory, IReadOnlyDictionary<string, string> names)
 {
-    private readonly Dictionary<string, double[]> _portraits = JsonSerializer.Deserialize<Dictionary<string, double[]>>(
+    private readonly KeyValuePair<string, double[]>[] _portraits = JsonSerializer.Deserialize<Dictionary<string, double[]>>(
         File.ReadAllText(Path.Combine(dataDirectory, "strategy_portraits.json")))!
-        .ToDictionary(p => p.Key, p => Normalize(p.Value));
+        .Select(p => new KeyValuePair<string, double[]>(p.Key, Normalize(p.Value)))
+        .ToArray();
+
+    // 预计算 32×32 圆内采样归一化坐标，配合 LockBits 灰度缓冲实现无锁多线程批量匹配。
+    private static readonly (double U, double V)[] CircleSamples = BuildCircleSamples();
+
+    private static (double U, double V)[] BuildCircleSamples()
+    {
+        var coords = new List<(double U, double V)>(460);
+        for (int y = 0; y < 32; y++)
+            for (int x = 0; x < 32; x++)
+            {
+                if ((x - 15.5) * (x - 15.5) + (y - 15.5) * (y - 15.5) >= 144) continue;
+                coords.Add(((x + 0.5) / 32.0, (y + 0.5) / 32.0));
+            }
+        return coords.ToArray();
+    }
+
+    private sealed class GrayImage
+    {
+        public readonly int Width;
+        public readonly int Height;
+        public readonly float[] Luma;
+
+        public GrayImage(Bitmap image)
+        {
+            Width = image.Width;
+            Height = image.Height;
+            Luma = new float[Width * Height];
+            var rect = new Rectangle(0, 0, Width, Height);
+            var data = image.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format24bppRgb);
+            try
+            {
+                int stride = data.Stride;
+                byte[] buffer = new byte[stride * Height];
+                Marshal.Copy(data.Scan0, buffer, 0, buffer.Length);
+                Parallel.For(0, Height, y =>
+                {
+                    int srcRow = y * stride;
+                    int dstRow = y * Width;
+                    for (int x = 0; x < Width; x++)
+                    {
+                        int p = srcRow + x * 3;
+                        Luma[dstRow + x] = 0.114f * buffer[p] + 0.587f * buffer[p + 1] + 0.299f * buffer[p + 2];
+                    }
+                });
+            }
+            finally
+            {
+                image.UnlockBits(data);
+            }
+        }
+
+        public double SampleBilinear(double x, double y)
+        {
+            double cx = Math.Clamp(x, 0, Width - 1);
+            double cy = Math.Clamp(y, 0, Height - 1);
+            int x0 = (int)cx;
+            int y0 = (int)cy;
+            int x1 = Math.Min(x0 + 1, Width - 1);
+            int y1 = Math.Min(y0 + 1, Height - 1);
+            double fx = cx - x0;
+            double fy = cy - y0;
+            int row0 = y0 * Width;
+            int row1 = y1 * Width;
+            double top = Luma[row0 + x0] * (1 - fx) + Luma[row0 + x1] * fx;
+            double bot = Luma[row1 + x0] * (1 - fx) + Luma[row1 + x1] * fx;
+            return top * (1 - fy) + bot * fy;
+        }
+    }
 
     private static double[] Normalize(double[] values)
     {
@@ -22,38 +93,69 @@ public sealed class MatchStrategyReader(IOcrEngine ocr, string dataDirectory, IR
     {
         using var stream = new MemoryStream(frame);
         using var image = new Bitmap(stream);
-        double baseScale = Math.Min(image.Width / 1920d, image.Height / 1080d);
+        var gray = new GrayImage(image);
+        double baseScale = Math.Min(gray.Width / 1920d, gray.Height / 1080d);
         // 收店或部分卡位已空时，卡距估出的缩放会漂移；头像始终锚在右上。
         return new[] { uiScale, 1d, 100d / 90 }.Distinct().Select(k =>
         {
             double scale = baseScale * k;
-            return Portrait(image, new RectangleF((float)(image.Width - 124 * scale), (float)(259 * scale),
+            return Portrait(gray, new RectangleF((float)(gray.Width - 124 * scale), (float)(259 * scale),
                 (float)(112 * scale), (float)(112 * scale)));
         }).OrderByDescending(m => m.Id != null).ThenByDescending(m => m.Score).First();
     }
 
-    private (string? Id, double Score, double Margin) Portrait(Bitmap image, RectangleF bounds, bool grid = false, string? expected = null)
+    private (string? Id, double Score, double Margin) Portrait(GrayImage gray, RectangleF bounds, bool grid = false, string? expected = null)
     {
-        using var small = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(small))
+        int count = CircleSamples.Length;
+        double[] raw = new double[count];
+        double sum = 0;
+        for (int i = 0; i < count; i++)
         {
-            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            g.DrawImage(image, new Rectangle(0, 0, 32, 32), bounds, GraphicsUnit.Pixel);
+            var (u, v) = CircleSamples[i];
+            double sx = bounds.X + u * bounds.Width - 0.5;
+            double sy = bounds.Y + v * bounds.Height - 0.5;
+            double val = gray.SampleBilinear(sx, sy);
+            raw[i] = val;
+            sum += val;
         }
-        var pixels = new List<double>();
-        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++)
+        double mean = sum / count;
+        double normSq = 0;
+        for (int i = 0; i < count; i++)
         {
-            if ((x - 15.5) * (x - 15.5) + (y - 15.5) * (y - 15.5) >= 144) continue;
-            var c = small.GetPixel(x, y);
-            pixels.Add(.299 * c.R + .587 * c.G + .114 * c.B);
+            double d = raw[i] - mean;
+            raw[i] = d;
+            normSq += d * d;
         }
-        var sample = Normalize(pixels.ToArray());
-        var scores = _portraits.Select(p => (Id: p.Key, Score: p.Value.Zip(sample, (a, b) => a * b).Sum()))
-            .OrderByDescending(p => p.Score).Take(2).ToArray();
-        double margin = scores[0].Score - scores[1].Score;
-        bool matched = scores[0].Score >= (grid ? .68 : .65) && margin >= (grid ? .1 : .15);
-        if (grid && scores[0].Id == expected && scores[0].Score >= .58 && margin >= .15) matched = true;
-        return (matched ? scores[0].Id : null, scores[0].Score, margin);
+        if (normSq > 0)
+        {
+            double invLen = 1.0 / Math.Sqrt(normSq);
+            for (int i = 0; i < count; i++) raw[i] *= invLen;
+        }
+
+        string? bestId = null;
+        double bestScore = double.NegativeInfinity;
+        double secondScore = double.NegativeInfinity;
+        foreach (var entry in _portraits)
+        {
+            var vec = entry.Value;
+            double dot = 0;
+            int len = Math.Min(vec.Length, count);
+            for (int i = 0; i < len; i++) dot += vec[i] * raw[i];
+            if (dot > bestScore)
+            {
+                secondScore = bestScore;
+                bestScore = dot;
+                bestId = entry.Key;
+            }
+            else if (dot > secondScore)
+            {
+                secondScore = dot;
+            }
+        }
+        double margin = bestScore - secondScore;
+        bool matched = bestScore >= (grid ? .68 : .65) && margin >= (grid ? .1 : .15);
+        if (grid && bestId == expected && bestScore >= .58 && margin >= .15) matched = true;
+        return (matched ? bestId : null, bestScore, margin);
     }
 
     public sealed record Option(string? Id, string? Name);
@@ -74,27 +176,41 @@ public sealed class MatchStrategyReader(IOcrEngine ocr, string dataDirectory, IR
     {
         using var stream = new MemoryStream(frame);
         using var image = new Bitmap(stream);
+        var gray = new GrayImage(image);
         double scale = Math.Min(width / 1920d, height / 1080d);
         var order = names.Keys.ToArray();
-        List<(Option Option, double X, double Y)> best = [];
+        (Option Option, double X, double Y)[] best = [];
         int most = -1;
-        // UI90 首屏五列，UI100 首屏四列；用实际头像匹配数选择布局。
+        // UI90 首屏五列，UI100 首屏四列；多线程并行扫描全部槽位并用实际头像匹配数选择布局。
         foreach (var (zoom, columns) in new[] { (1d, 5), (100d / 90, 4) })
         {
             double s = scale * zoom;
-            List<(Option Option, double X, double Y)> slots = [];
+            var coords = new List<(int Index, double X, double Y)>(25);
             for (int row = 0; row < 5; row++)
-            for (int col = 0; col < columns; col++)
+                for (int col = 0; col < columns; col++)
+                {
+                    double x = (width - 1920 * scale) / 2 + ((expanded ? 610 : 966) + 189 * col) * s;
+                    double y = (height - 1080 * scale) / 2 + (332 + 189 * row) * s;
+                    if (y - 58 * s >= height || x >= width) continue;
+                    coords.Add((row * columns + col, x, y));
+                }
+            var slots = new (Option Option, double X, double Y)[coords.Count];
+            Parallel.For(0, coords.Count, i =>
             {
-                double x = (width - 1920 * scale) / 2 + ((expanded ? 610 : 966) + 189 * col) * s;
-                double y = (height - 1080 * scale) / 2 + (332 + 189 * row) * s;
-                if (y - 58 * s >= height || x >= width) continue;
-                var match = new[] { 58, 68, 76, 84 }.Where(r => y + r * s < height)
-                    .Select(r => Portrait(image, new((float)(x - r * s), (float)(y - r * s),
-                        (float)(2 * r * s), (float)(2 * r * s)), grid: true, expected: order.ElementAtOrDefault(row * columns + col)))
-                    .Where(m => m.Id != null).OrderByDescending(m => m.Score).FirstOrDefault();
-                slots.Add((new(match.Id, match.Id == null ? null : names[match.Id]), x / width, Math.Min(y, height - 12 * s) / height));
-            }
+                var (idx, x, y) = coords[i];
+                string? expected = idx < order.Length ? order[idx] : null;
+                (string? Id, double Score, double Margin) bestMatch = (null, double.NegativeInfinity, 0);
+                foreach (int r in new[] { 58, 68, 76, 84 })
+                {
+                    if (y + r * s >= height) continue;
+                    var m = Portrait(gray, new((float)(x - r * s), (float)(y - r * s),
+                        (float)(2 * r * s), (float)(2 * r * s)), grid: true, expected: expected);
+                    if (m.Id != null && m.Score > bestMatch.Score)
+                        bestMatch = m;
+                }
+                slots[i] = (new(bestMatch.Id, bestMatch.Id == null ? null : names[bestMatch.Id]),
+                    x / width, Math.Min(y, height - 12 * s) / height);
+            });
             int found = slots.Count(slot => slot.Option.Id != null);
             if (found > most) { most = found; best = slots; }
         }
@@ -103,10 +219,10 @@ public sealed class MatchStrategyReader(IOcrEngine ocr, string dataDirectory, IR
             var group = await ocr.RecognizeRegionAsync(frame, (int)(width * .25), (int)(height * .12),
                 (int)(width * .5), (int)(height * .12));
             if (group.Any(t => t.Text.Replace(" ", "").Contains("泛用型策略")))
-                for (int i = 0; i < Math.Min(order.Length, best.Count); i++)
+                for (int i = 0; i < Math.Min(order.Length, best.Length); i++)
                     if (best[i].Option.Id == null) best[i] = (new(order[i], names[order[i]]), best[i].X, best[i].Y);
         }
-        return best.ToArray();
+        return best;
     }
 
     public async Task<string?> ReadSelectionAsync(byte[] frame, int width, int height)

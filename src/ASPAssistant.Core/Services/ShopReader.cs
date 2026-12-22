@@ -34,6 +34,14 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
     }
     private double? TryGetConfirmedUiScale(int width, int height)
         => _confirmedSize == (width, height) ? _confirmedUiScale : null;
+    public void SeedConfirmedUiScale(double uiScale, int width, int height)
+    {
+        if (uiScale is >= 1d and <= 100d / 90d && width > 0 && height > 0)
+        {
+            _confirmedUiScale = uiScale;
+            _confirmedSize = (width, height);
+        }
+    }
     public bool ReadPrices { get; set; }
     public int[] EmptySlots { get; private set; } = [];
     internal bool NeedsEmptyConfirmation => _emptyReadings == 1;
@@ -109,18 +117,14 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
             height = enlarged.Height;
         }
         var workingImage = enlarged ?? source;
-        double k = GameUiScale.Shop(workingImage);
+        double measuredK = GameUiScale.Shop(workingImage);
         double scale = Math.Min(width / 1920.0, height / 1080.0);
-        bool hasCards = ShopLayout.HasCards(workingImage, k, theme);
-        if (!hasCards && TryGetConfirmedUiScale(width, height) is double prevK
-            && ShopLayout.HasCards(workingImage, prevK, theme))
+        double? prevK = TryGetConfirmedUiScale(width, height);
+        double k = ShopLayout.ResolveUiScale(workingImage, measuredK, theme, prevK, out bool hasCards);
+        if (hasCards)
         {
-            AppLogger.Info("Shop", $"UI 缩放回退: 测得={k:F3} -> 已确认={prevK:F3}");
-            k = prevK;
-            hasCards = true;
-        }
-        else if (hasCards)
-        {
+            if (Math.Abs(k - measuredK) > 1e-3)
+                AppLogger.Info("Shop", $"UI 缩放修正: 测得={measuredK:F3} -> 实测卡边={k:F3}");
             _confirmedUiScale = k;
             _confirmedSize = (width, height);
         }

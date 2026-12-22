@@ -4,7 +4,7 @@ using System.Text.Json;
 namespace ASPAssistant.Core.Services;
 
 public sealed record AdaptChoice(string Id, string Name, string Desc, int? Tier, string? Enemy = null);
-public sealed record AdaptReading(string Family, AdaptChoice?[] Cards);
+public sealed record AdaptReading(string Family, AdaptChoice?[] Cards, bool IsCoop = false, bool?[]? Availability = null);
 
 public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice[] tactics)
 {
@@ -58,10 +58,12 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
     public async Task<AdaptReading?> ReadAsync(byte[] frame, int width, int height, bool solo)
     {
         double scale = Math.Min(width / 1920d, height / 1080d);
+        List<OcrTextResult>? observations = solo ? null : [];
         async Task<string> Read(int x, int y, int w, int h)
         {
             var lines = await ocr.RecognizeRegionAsync(frame, (int)(x*scale), (int)(y*scale),
                 (int)(w*scale), (int)(h*scale));
+            observations?.AddRange(lines);
             return Normalize(string.Concat(lines.OrderBy(l => l.Box.Y / (int)Math.Max(1, 12*scale))
                 .ThenBy(l => l.Box.X).Select(l => l.Text)));
         }
@@ -118,21 +120,116 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             if (rows.Length == 0 || rows.Max()-rows.Min() > 48) return new(family, cards);
             rowShift = (int)rows.Average() - 259;
         }
+        var samples = new CardSample?[cards.Length];
+        using var stream = solo || frame.Length == 0 ? null : new MemoryStream(frame, writable: false);
+        using var image = stream is null ? null : new System.Drawing.Bitmap(stream);
         for (int i = 0; i < cards.Length; i++)
         {
+            observations?.Clear();
             int dx = i % 3 * 462, dy = i / 3 * 401 + rowShift;
             int nameX = X(476 + dx);
             int y = family == "bounty" ? 195 : 213;
             string name = await Read(nameX, y + dy, X(719 + dx) - nameX, 303 - y);
             var matches = pool.Where(c => MatchesCardName(family, name, c.Name)).ToArray();
+            string body = !solo || (family == "bounty" && matches.Length > 0)
+                ? await Read(X(338 + dx), 307 + dy, X(717 + dx) - X(338 + dx), 178)
+                : string.Empty;
+            if (image is not null && observations is { Count: > 0 })
+                samples[i] = Sample(image, observations, name + body);
             if (family == "bounty" && matches.Length > 0)
             {
                 // 同名、同档悬赏可以指向不同敌人，用效果文字核对具体目标。
-                string body = await Read(X(338 + dx), 307 + dy, X(717 + dx) - X(338 + dx), 178);
                 matches = matches.Where(c => c.Enemy is { Length: > 0 } e && body.Contains(Normalize(e))).ToArray();
             }
             if (matches.Length == 1) cards[i] = matches[0];
         }
-        return new(family, cards);
+        if (solo) return new(family, cards);
+        var reference = samples.OfType<CardSample>().Where(sample => !sample.LightOverlay).ToArray();
+        double peak = reference.Select(sample => sample.P90).DefaultIfEmpty().Max();
+        double mean = reference.Select(sample => sample.Mean).DefaultIfEmpty().Max();
+        return new(family, cards, true, samples.Select(sample => sample?.IsAvailable(peak, mean)).ToArray());
+    }
+
+    // coop_support.py:243–254, _sample_card_coop_visual_stats and lines 871–919.
+    private static readonly string[] TakenMarkers =
+        ["已被选择", "已被选", "已选择", "已选定", "不可选", "已占用", "已领取", "已售罄", "已被队友", "他人已选"];
+
+    private sealed record CardSample(bool Taken, double P90, double Mean, double Saturated,
+        double Median, double LightGray, double Avatar, double Bright)
+    {
+        public bool LightOverlay => LightGray >= .42 && Median >= 100
+            || LightGray >= .35 && Median >= 95 && Avatar >= .045;
+
+        public bool IsAvailable(double peak, double mean) => !Taken && !LightOverlay
+            && !(P90 < 145 && Saturated < .01 && Bright < .005)
+            && !(peak >= 145 && P90 <= peak * .62 && Mean <= mean * .72);
+    }
+
+    private static CardSample? Sample(System.Drawing.Bitmap image, List<OcrTextResult> lines, string text)
+    {
+        int left = lines.Min(line => line.Box.X);
+        int right = lines.Max(line => line.Box.X + line.Box.W);
+        int top = lines.Min(line => line.Box.Y);
+        int bottom = lines.Max(line => line.Box.Y + line.Box.H);
+        if (text.Length < 2 || left < 0 || top < 0 || right > image.Width || bottom > image.Height
+            || left >= right || top >= bottom) return null;
+        int padX = Math.Max(6, (int)Math.Round((right - left) * .08));
+        int padY = Math.Max(6, (int)Math.Round((bottom - top) * .12));
+        int avatarLeft = Math.Max(0, right - Math.Max(55, (int)Math.Round(image.Width * .065)));
+        int avatarRight = Math.Min(image.Width, right + Math.Max(18, (int)Math.Round(image.Width * .022)));
+        int avatarTop = Math.Max(0, top - Math.Max(55, (int)Math.Round(image.Height * .105)));
+        int avatarBottom = Math.Max(avatarTop + 1, top - Math.Max(6, (int)Math.Round(image.Height * .012)));
+        int[] histogram = new int[256];
+        int total = 0, bright = 0, saturated = 0, gray = 0, avatar = 0;
+        long sum = 0;
+        void Scan(int x0, int y0, int x1, int y1, bool isAvatar)
+        {
+            var area = System.Drawing.Rectangle.FromLTRB(x0, y0, x1, y1);
+            var data = image.LockBits(area, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+            try
+            {
+                byte[] row = new byte[area.Width * 3];
+                for (int y = 0; y < area.Height; y++)
+                {
+                    System.Runtime.InteropServices.Marshal.Copy(data.Scan0 + y * data.Stride, row, 0, row.Length);
+                    for (int x = 0; x < row.Length; x += 3)
+                    {
+                        int value = Math.Max(row[x], Math.Max(row[x + 1], row[x + 2]));
+                        int min = Math.Min(row[x], Math.Min(row[x + 1], row[x + 2]));
+                        float saturation = value > 1 ? (float)(value - min) / value * 255 : 0;
+                        if (isAvatar)
+                        {
+                            if (saturation >= 65 && value >= 90) avatar++;
+                            continue;
+                        }
+                        histogram[value]++;
+                        sum += value;
+                        total++;
+                        if (value >= 170) bright++;
+                        if (saturation >= 45 && value >= 80) saturated++;
+                        if (value is >= 120 and <= 220 && saturation < 30) gray++;
+                    }
+                }
+            }
+            finally { image.UnlockBits(data); }
+        }
+        Scan(Math.Max(0, left - padX), Math.Max(0, top - padY),
+            Math.Min(image.Width, right + padX), Math.Min(image.Height, bottom + padY), false);
+        Scan(avatarLeft, avatarTop, avatarRight, avatarBottom, true);
+        int ValueAt(int ordinal)
+        {
+            int value = 0;
+            while (ordinal >= histogram[value]) ordinal -= histogram[value++];
+            return value;
+        }
+        double Percentile(double fraction)
+        {
+            double index = (total - 1) * fraction;
+            int low = ValueAt((int)index);
+            return low + (ValueAt((int)Math.Ceiling(index)) - low) * (index - (int)index);
+        }
+        return new(TakenMarkers.Any(marker => text.Contains(marker, StringComparison.Ordinal)),
+            Percentile(.9), (double)sum / total, (double)saturated / total, Percentile(.5), (double)gray / total,
+            (double)avatar / ((avatarRight - avatarLeft) * (avatarBottom - avatarTop)), (double)bright / total);
     }
 }
