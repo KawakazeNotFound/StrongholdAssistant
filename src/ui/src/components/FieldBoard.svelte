@@ -2064,6 +2064,9 @@
     color: var(--fg-1);
   }
   .seg.pmode {
+    position: relative;
+    z-index: 1;
+    pointer-events: auto;
     margin-right: 2px;
   }
   .seg.pmode button.on {

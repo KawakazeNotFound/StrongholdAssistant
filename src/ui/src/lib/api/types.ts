@@ -411,11 +411,13 @@ export interface StrategyAdvice {
   /** 估计按的难度，如「规程等级16」；多人模式写「按单人规程等级 n 估」 */
   basis: string
   /** 全部候选策略，按推荐顺序（第 0 个最推荐）。clearRate 0～1；reachedRound 预计撑到的回合（可带小数） */
-  items: { strategyId: string; clearRate: number; reachedRound: number }[]
+  items: { strategyId: string; clearRate: number; reachedRound: number; rank?: number | null }[]
   /** 所有候选的平均，用来显示「比平均高多少」 */
   average: { clearRate: number; reachedRound: number }
   /** 用到的假设，逐条显示，如「按复刻自带机器人的打法估计」「多人模式按单人估」 */
   assumptions: string[]
+  /** 使用的推荐引擎 id（如 alphaark_bloodwolf）；缺省表示旧版胜率回归模型 */
+  engine?: ShopAdviceEngineId | null
 }
 
 /** 顶栏一个盟约图标读到的状态 */
@@ -1074,6 +1076,10 @@ export interface ControlSettings {
   stopHotkey: string
   /** 本机接口（HTTP，任务 392）是否监听，默认 false。关着时 sa 命令行连不上 */
   api: boolean
+  /** 放置模式：false = 人工模式（只给推荐、手动点摆位），true = 自动放置模式（模型给出可执行的站位决策时自动高速摆位） */
+  autoPlacement?: boolean
+  /** 极速放置模式（参考 MAA 滑动节拍与 MuMu/MaaTouch 直连通道），默认 true */
+  fastPlacement?: boolean
 }
 
 /** 执行模式，从保守到激进：dryRun 只在截图上标出会点哪，不发输入；confirm 每个动作等用户点「执行」；auto 一口气做完（仍逐个核对） */
@@ -1102,8 +1108,8 @@ export type GameAction =
 /** 一批操作的执行情况（任务 391）。一个实例同时只有一批 */
 export interface ControlJob {
   id: string
-  /** 谁下发的：界面按钮（如「照推荐摆」）还是本机接口 */
-  source: 'ui' | 'api'
+  /** 谁下发的：界面按钮（如「照推荐摆」）、自动放置触发还是本机接口 */
+  source: 'ui' | 'api' | 'auto'
   /** 实际用的模式（下发要求和设置上限里更保守的那个） */
   mode: ControlMode
   /**
@@ -2039,6 +2045,8 @@ export interface Api {
   controlJob(): Promise<ControlJob | null>
   /** 后端推送：批次状态或任意一步有变化 */
   onControlJob(cb: (job: ControlJob) => void): () => void
+  /** 后端推送：设置因宿主安全接管（如手动打断自动放置）而变化 */
+  onSettings?(cb: (s: Settings) => void): () => void
   /** 本机接口状态（任务 392） */
   controlApi(): Promise<ControlApiStatus>
 }

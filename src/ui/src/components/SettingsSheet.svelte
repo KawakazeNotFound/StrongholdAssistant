@@ -1106,8 +1106,32 @@
     </section>
     {#if control.settings.enabled}
       <section>
+        <h4>放置模式 <small>可随时在本局页或这里一键切换</small></h4>
+        <div class="scales two">
+          <button class:on={!control.autoPlacement} onclick={() => control.setAutoPlacement(false)}>人工模式</button>
+          <button class:on={control.autoPlacement} onclick={() => control.setAutoPlacement(true)}>自动放置</button>
+        </div>
+        <p class="note">
+          {control.autoPlacement
+            ? '模型给出可执行的站位（AlphaArk 中途调整 / 终局精摆，或内置站位推荐）时自动高速摆好；你一动鼠标、按停止键或点停止就会立即切回人工模式。'
+            : '只在棋盘上标出推荐站位，由你自己摆，或手动点「游戏里摆」执行一次。'}
+        </p>
+      </section>
+      <section>
+        <h4>放置速度 <small>参考 MAA 高速滑动与直连触控</small></h4>
+        <div class="scales two">
+          <button class:on={control.settings.fastPlacement !== false} onclick={() => control.set({ fastPlacement: true })}>极速（MAA）</button>
+          <button class:on={control.settings.fastPlacement === false} onclick={() => control.set({ fastPlacement: false })}>逐格核对</button>
+        </div>
+        <p class="note">
+          {control.settings.fastPlacement !== false
+            ? 'MuMu 优先走外置渲染直连触控、雷电走常驻 MaaTouch/Minitouch，PC 走 2ms 高精度样条拖动；单批只标定一次棋盘坐标，跳过逐格重复 OCR，约 0.8 秒/人。'
+            : '每挪一个人前后各做一次完整识别核对，更保守但耗时较长。'}
+        </p>
+      </section>
+      <section>
         <h4>执行方式 <small>外部程序要求的也不会比这里更激进</small></h4>
-        <Seg items={MODES} value={control.settings.mode} onchange={(v) => control.set({ mode: v })} height={26} />
+        <Seg items={MODES} value={control.settings.mode} onchange={(v) => control.set({ mode: v, ...(v !== 'auto' ? { autoPlacement: false } : {}) })} height={26} />
         <p class="note">{MODES.find((m) => m.id === control.settings.mode)?.tip}。建议从试运行开始，熟悉了再换。</p>
       </section>
       <section class="keyrows">

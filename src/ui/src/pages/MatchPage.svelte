@@ -113,9 +113,19 @@
     pickingSt = false
     stq = ''
   }
-  // 开局选策略推荐（决策 S2）：没选策略时列前 3 个；选了之后在策略卡上标名次。数值是复刻里机器人打的估计
+  // 开局选策略推荐（决策 S2）：没选策略时列前 3 个；选了之后在策略卡上标名次。
   const advice = $derived(m.strategyAdvice?.status === 'ok' ? m.strategyAdvice : null)
-  const adviceMap = $derived(advice ? new Map(advice.items.map((x, i) => [x.strategyId, { clearRate: x.clearRate, rank: i + 1 }])) : null)
+  const adviceIsAlphaArk = $derived(!!advice?.engine?.startsWith('alphaark'))
+  const adviceMap = $derived(
+    advice
+      ? new Map(
+          advice.items.map((x, i) => [
+            x.strategyId,
+            { clearRate: x.clearRate, rank: x.rank ?? i + 1, rankOnly: !!advice.engine?.startsWith('alphaark') },
+          ]),
+        )
+      : null,
+  )
   const topAdvice = $derived(
     advice?.items.slice(0, 3).map((x) => ({ ...x, s: app.catalog.strategies.find((s) => s.id === x.strategyId) })).filter((x) => x.s) ?? [],
   )
@@ -308,7 +318,7 @@
       <div>
         <div class="sn">
           <b>{strategy.name}</b><span>{strategy.initiator}</span>{#if m.strategySource === 'recognized'}<em class="auto">自动识别</em>{/if}
-          {#if adviceMap?.has(strategy.id)}{@const a = adviceMap.get(strategy.id)!}<em class="rk">推荐第 {a.rank} · 预计通关 {pct(a.clearRate)}</em>{/if}
+          {#if adviceMap?.has(strategy.id)}{@const a = adviceMap.get(strategy.id)!}<em class="rk">{a.rankOnly ? `推荐第 ${a.rank} 顺位` : `推荐第 ${a.rank} · 预计通关 ${pct(a.clearRate)}`}</em>{/if}
         </div>
         <p>{strategy.description}</p>
       </div>
@@ -316,7 +326,7 @@
   {:else if advice && topAdvice.length}
     <div class="advice">
       <div class="ah">
-        <b>推荐策略</b><span>{basisText(advice.basis)}</span>
+        <b>推荐策略</b><span>{adviceIsAlphaArk ? advice.basis : basisText(advice.basis)}</span>
         <button class="tool" onclick={() => (pickingSt = true)}>全部策略</button>
       </div>
       {#each topAdvice as x, i (x.strategyId)}
@@ -324,10 +334,16 @@
           <i class="no">{i + 1}</i>
           <img src={asset.strategy(x.strategyId)} alt="" />
           <div class="an"><b>{x.s!.name}</b><span>{x.s!.initiator}</span></div>
-          <div class="av">
-            <b>{pct(x.clearRate)}</b><em>预计通关 · {diff(x.clearRate - advice.average.clearRate)}</em>
-            <span>撑到第 {x.reachedRound.toFixed(1)} 回合</span>
-          </div>
+          {#if adviceIsAlphaArk}
+            <div class="av">
+              <b>{i === 0 ? '首选' : `第 ${i + 1} 顺位`}</b><em>模型优先</em>
+            </div>
+          {:else}
+            <div class="av">
+              <b>{pct(x.clearRate)}</b><em>预计通关 · {diff(x.clearRate - advice.average.clearRate)}</em>
+              <span>撑到第 {x.reachedRound.toFixed(1)} 回合</span>
+            </div>
+          {/if}
         </button>
       {/each}
       <button class="why" onclick={() => (adviceWhy = !adviceWhy)}>
@@ -335,7 +351,9 @@
       </button>
       {#if adviceWhy}
         <ul class="wl" transition:slide={sl}>
-          <li>平均：预计通关 {pct(advice.average.clearRate)}，撑到第 {advice.average.reachedRound.toFixed(1)} 回合</li>
+          {#if !adviceIsAlphaArk}
+            <li>平均：预计通关 {pct(advice.average.clearRate)}，撑到第 {advice.average.reachedRound.toFixed(1)} 回合</li>
+          {/if}
           {#each advice.assumptions as t (t)}<li>{t}</li>{/each}
         </ul>
       {/if}

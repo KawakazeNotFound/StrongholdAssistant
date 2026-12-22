@@ -16,8 +16,8 @@
     /** 搜索词：按名字、发起者、效果过滤 */
     q?: string
     onpick?: (id: string) => void
-    /** 开局推荐（决策 S2）：策略 id → 预计通关率 0～1，头像下方显示百分比，详情里写名次 */
-    advice?: Map<string, { clearRate: number; rank: number }> | null
+    /** 开局推荐（决策 S2）：策略 id → 预计通关率或 AlphaArk 顺位 */
+    advice?: Map<string, { clearRate: number; rank: number; rankOnly?: boolean }> | null
   }
   let { selected = null, current = null, q = '', onpick, advice = null }: Props = $props()
   const pct = (v: number) => `${Math.round(v * 100)}%`
@@ -49,7 +49,7 @@
           <b>{viewing.name}</b><span>{viewing.initiator}</span>
           {#if viewing.id === current}<em class="term now">本局</em>{/if}
           {#if onpick && selected === viewing.id}<em class="sel"><Icon name="check" size={11} />已选</em>{/if}
-          {#if advice?.has(viewing.id)}{@const a = advice.get(viewing.id)!}<em class="adv">推荐第 {a.rank} · 预计通关 {pct(a.clearRate)}</em>{/if}
+          {#if advice?.has(viewing.id)}{@const a = advice.get(viewing.id)!}<em class="adv">{a.rankOnly ? `推荐第 ${a.rank} 顺位` : `推荐第 ${a.rank} · 预计通关 ${pct(a.clearRate)}`}</em>{/if}
         </div>
         <p><GameText text={viewing.description} /></p>
       </div>
@@ -74,7 +74,7 @@
           {#if cov}<span class="cv"><span class="glyph" style:--src="url({asset.bond(cov)})"></span></span>{/if}
           {#if s.id === current}<span class="now term">本局</span>{/if}
           {#if selected === s.id}<span class="ck"><Icon name="check" size={11} /></span>{/if}
-          {#if advice?.has(s.id)}{@const a = advice.get(s.id)!}<span class="rate" class:top={a.rank <= 3}>{pct(a.clearRate)}</span>{/if}
+          {#if advice?.has(s.id)}{@const a = advice.get(s.id)!}<span class="rate" class:top={a.rank <= 3}>{a.rankOnly ? `#${a.rank}` : pct(a.clearRate)}</span>{/if}
         </button>
       {/each}
     </div>

@@ -139,6 +139,7 @@ export const bridgeApi: Api = {
   stopControl: call('stopControl'),
   controlJob: call('controlJob'),
   onControlJob: listen('controlJob'),
+  onSettings: listen('settings'),
   controlApi: call('controlApi'),
   onWindow: listen('window'),
   onMaximized: listen('maximized'),

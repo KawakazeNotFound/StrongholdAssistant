@@ -52,6 +52,7 @@
     ['fieldSyncing', '正在同步场上变化…'],
     ['mode', '只在单人规程里给建议'],
     ['targetCovenant', '先在「阵容」页追踪一套阵容，用它的核心盟约当本局目标'],
+    ['shopPrice', '模型报价与商店实价无法核对，已暂停购买'],
     ['unitIdentity', '场上或备战区有人没认出来，先点「场上」的「识别」'],
     ['units', '场上或备战区有人没认出来，先点「场上」的「识别」'],
     ['shopCard', '商店的卡还没认全'],
@@ -195,6 +196,21 @@
         <span class="tail">
           {#if !collapsed && valueText !== null}<span class="v" title="AlphaArk 价值网络局势估分（仅供参考，数值越高局势越优）">{valueText}</span>{/if}
           {#if share !== null}<span class="p">把握 {share}%</span>{/if}
+          <button
+            type="button"
+            class="sync-btn"
+            class:busy={field.recognizing}
+            disabled={field.recognizing}
+            title="重新识别当前场上并刷新模型建议"
+            onclick={() => field.recognize()}
+          ><Icon name="scan" size={11} />{field.recognizing ? '同步中' : '刷新'}</button>
+          <button
+            type="button"
+            class="place-mode"
+            class:on={control.autoPlacement}
+            title={control.autoPlacement ? '当前：全自动模式（自动买卖/装备/摆位/准备/选牌，点击切回人工）' : '当前：人工模式（点击切到全自动模式）'}
+            onclick={() => control.setAutoPlacement(!control.autoPlacement)}
+          >{control.autoPlacement ? '全自动' : '人工'}</button>
           {@render toggleBtn()}
         </span>
       {:else}
@@ -202,6 +218,14 @@
         <span class="r">商店建议：{reason}</span>
         <span class="tail">
           {#if !collapsed && engineBadge}<span class="tag">{engineBadge}</span>{/if}
+          <button
+            type="button"
+            class="sync-btn"
+            class:busy={field.recognizing}
+            disabled={field.recognizing}
+            title="重新识别当前场上并刷新模型建议"
+            onclick={() => field.recognize()}
+          ><Icon name="scan" size={11} />{field.recognizing ? '同步中' : '刷新'}</button>
           {@render toggleBtn()}
         </span>
       {/if}
@@ -377,6 +401,52 @@
   }
   .toggle :global(svg) {
     color: currentColor;
+  }
+  .sync-btn {
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--fg-2);
+    background: var(--bg-2);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .sync-btn:hover:not(:disabled) {
+    color: var(--fg-0);
+    background: var(--bg-3);
+  }
+  .sync-btn:disabled,
+  .sync-btn.busy {
+    opacity: 0.65;
+    cursor: default;
+  }
+  .sync-btn :global(svg) {
+    color: currentColor;
+  }
+  .place-mode {
+    flex: none;
+    height: 19px;
+    padding: 0 6px;
+    border-radius: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--fg-2);
+    background: var(--bg-2);
+    box-shadow: inset 0 0 0 1px var(--line);
+  }
+  .place-mode:hover {
+    color: var(--fg-0);
+    background: var(--bg-3);
+  }
+  .place-mode.on {
+    color: var(--mint-ink);
+    background: var(--mint);
+    box-shadow: none;
   }
   .v {
     color: var(--fg-2);

@@ -38,6 +38,12 @@
     if (job.state === 'done') {
       if (job.mode === 'dryRun') return `试运行做完：${job.steps.length} 步都只标在截图上，没有碰游戏。点图看每一步会点哪。`
       const unchecked = job.steps.filter((s) => s.state === 'done' && s.verified === null).length
+      if (job.mode === 'auto' && unchecked === done && job.steps.every((s) => s.action.type === 'move')) {
+        return `极速放置完成：已摆好 ${done} 步（MAA 节奏）。`
+      }
+      if (job.source === 'auto' && job.mode === 'auto') {
+        return `全自动执行完成：已完成 ${done} 步${unchecked ? `（${unchecked} 步未核对）` : '，已核对'}。`
+      }
       return `做完了 ${done} 步${unchecked ? `，其中 ${unchecked} 步读不出结果、没核对（如朝向）` : '，都核对过'}。`
     }
     return job.message ?? (job.state === 'stopped' ? '已停止' : '出错停下了')
@@ -48,7 +54,7 @@
   <div class="bar" class:bad={job.state === 'failed'} class:wait={job.state === 'waitingConfirm'} in:fly={{ y: 16, duration: 220, easing: cubicOut }} out:fade={{ duration: 150 }}>
     <div class="top">
       <Icon name="robot" size={15} />
-      <b>{job.source === 'api' ? '外部程序在操作' : '自动操作'}</b>
+      <b>{job.source === 'api' ? '外部程序在操作' : job.source === 'auto' ? '全自动' : '自动操作'}</b>
       <span class="mode m-{job.mode}">{MODES.find((m) => m.id === job.mode)?.label}</span>
       <button class="prog term" onclick={() => (list = !list)} title="看全部步骤">{index}/{job.steps.length}<Icon name={list ? 'arrowUp' : 'arrowDown'} size={12} /></button>
       <span class="sp"></span>

@@ -1223,5 +1223,6 @@ export const mockApi: Api = {
     controlListeners.add(cb)
     return () => controlListeners.delete(cb)
   },
+  onSettings: () => () => {},
   controlApi: () => wait({ address: settings.control.api ? 'http://127.0.0.1:51234' : null, profile: 'default' }, 0),
 }

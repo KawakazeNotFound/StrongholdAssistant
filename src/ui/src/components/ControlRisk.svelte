@@ -7,7 +7,7 @@
   // 开启自动操作前的风险说明（docs/自动操作.md「风险提示与开启」，用户 2026-11-19 定：照做、给提示、后果自负）。
   // 单独一页，勾选后「开启」才能点；关掉或点「先不开」什么也不改
   let agreed = $state(false)
-  const close = () => ((control.riskOpen = false), (agreed = false))
+  const close = () => ((agreed = false), control.cancelRisk())
 </script>
 
 <svelte:window onkeydown={(e) => control.riskOpen && e.key === 'Escape' && close()} />

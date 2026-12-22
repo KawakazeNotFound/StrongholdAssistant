@@ -220,6 +220,11 @@ export class AppState {
     // 宿主识别到新的开局信息页时推送
     api.onMatch((m) => (this.match = m))
     api.onConnection((c) => (this.connection = c))
+    api.onSettings?.((s) => {
+      const wasAuto = Boolean(this.settings.control?.autoPlacement)
+      this.settings = s
+      if (wasAuto && !s.control?.autoPlacement) this.showToast('检测到手动接管，已切回人工模式')
+    })
     // 单人规程商店建议（409）：按 stateRevision 只留最新一条
     api.onShopAdvice((a) => {
       if (!this.shopAdvice || a.stateRevision > this.shopAdvice.stateRevision) this.shopAdvice = a

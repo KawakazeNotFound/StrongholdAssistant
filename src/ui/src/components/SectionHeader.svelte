@@ -74,13 +74,15 @@
       var(--noise),
       linear-gradient(180deg, var(--head-hi-top), var(--head-hi-bottom));
   }
-  /* 整条可点：文字不接点击，右侧按钮盖在点击区之上 */
-  .fold > :global(:not(button)) {
+  /* 整条可点：文字不接点击，右侧按钮与分段开关盖在点击区之上 */
+  .fold > :global(:not(button):not(.seg)) {
     pointer-events: none;
   }
-  .sh > :global(button:not(.hit)) {
+  .sh > :global(button:not(.hit)),
+  .sh > :global(.seg) {
     position: relative;
     z-index: 1;
+    pointer-events: auto;
   }
   .chev {
     display: grid;
