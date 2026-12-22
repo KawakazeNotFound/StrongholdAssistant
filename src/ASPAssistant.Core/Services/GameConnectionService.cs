@@ -303,6 +303,8 @@ public sealed class GameConnectionService : IDisposable
             if (status != MaaJobStatus.Succeeded) throw new IOException($"Screencap status={status}");
             if (!_controller.GetCachedImage(image) || image.IsEmpty)
                 throw new IOException("Cached image is empty");
+            if (!WindowGeometry.IsSupportedGameAspectRatio(image.Width, image.Height))
+                throw new IOException("图像为空、无效或不是横屏 16:9");
         }
         catch
         {
@@ -316,8 +318,6 @@ public sealed class GameConnectionService : IDisposable
     {
         using var image = new MaaImageBuffer();
         CaptureExtrasInto(image);
-        if (!WindowGeometry.IsSupportedGameAspectRatio(image.Width, image.Height))
-            throw new IOException("图像为空、无效或不是横屏 16:9");
         if (!image.TryGetEncodedData(out byte[]? png) || png is null || png.Length == 0)
             throw new IOException("Encoded image is empty");
         return png;

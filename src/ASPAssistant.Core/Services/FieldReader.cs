@@ -29,8 +29,11 @@ public sealed partial class FieldReader : IDisposable
     private readonly Dictionary<bool, BoardProjection> _bossProjections;
     private int? _round;
     private string? _lastMap;
+    private string? _pendingMap;
+    private BoardCamera? _lastCamera;
+    private (int Width, int Height) _lastCameraSize;
     private Dictionary<int, ShopItem> _shopCards = new();
-    private (int, int, bool)? _frameKey;
+    private (int Width, int Height)? _frameSize;
     public GameShopTheme Theme { get; set; }
     public FieldOverlayGeometry? OverlayGeometry { get; private set; }
 
@@ -89,7 +92,7 @@ public sealed partial class FieldReader : IDisposable
         _summonMatcher?.Dispose();
         _summonOperatorMatcher?.Dispose();
     }
-    public void Reset() { _boards.Clear(); _round = null; _lastMap = null; KnownMap = null; _shopCards.Clear(); Summons = []; }
+    public void Reset() { _boards.Clear(); _round = null; _lastMap = null; _pendingMap = null; _lastCamera = null; _lastCameraSize = default; _frameSize = null; KnownMap = null; _shopCards.Clear(); Summons = []; }
 
     // 就绪控件可能露在外部窗口旁；棋盘中大面积连续的中性纯色不是地形纹理。
     internal static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(byte[] frame)
@@ -174,17 +177,25 @@ public sealed partial class FieldReader : IDisposable
         using var boardStream = ReferenceEquals(boardFrame, frame) ? null : new MemoryStream(boardFrame);
         using var normalizedBitmap = boardStream is null ? null : new Bitmap(boardStream);
         var boardBitmap = normalizedBitmap ?? bitmap;
+        var size = (bitmap.Width, bitmap.Height);
+        if (_frameSize != size)
+        {
+            _boards.Clear();
+            _lastCamera = null;
+            _lastCameraSize = default;
+            _frameSize = size;
+        }
         var key = (bitmap.Width, bitmap.Height, shopVisible);
-        if (_frameKey != key) { _boards.Clear(); _frameKey = key; }
-        KnownMap = _lastMap ?? KnownMap;
+        string? mapHint = KnownMap ?? _lastMap;
         _boards.TryGetValue(key, out var board);
+        if (board is not null && KnownMap is not null && board.MapId != KnownMap) board = null;
         BoardMatch? cameraOnly = null;
-        if (BossRound && KnownMap is not null)
-            board = _board.RecognizeDetailed(boardFrame, KnownMap, bossRound: true).Match;
+        if (BossRound && mapHint is not null)
+            board = _board.RecognizeDetailed(boardFrame, mapHint, bossRound: true).Match;
         else if (board is null)
         {
             // 空卡较多时商店长边会漏检；镜头由棋盘本身判定，不能直接把“没检测到卡”当收店。
-            var ordinary = _board.RecognizeDetailed(boardFrame, KnownMap);
+            var ordinary = _board.RecognizeDetailed(boardFrame, mapHint);
             board = ordinary.Match;
             if (board is null && BossRound && (ordinary.Camera == BoardCamera.Expanded) != shopVisible)
             {
@@ -193,9 +204,25 @@ public sealed partial class FieldReader : IDisposable
                 if (boss.Camera == ordinary.Camera && Math.Abs(boss.LeftScore!.Value - boss.RightScore!.Value) >= 5)
                     cameraOnly = boss.Match;
             }
-            if (board is not null) _boards[key] = board;
         }
-        _lastMap = board?.MapId ?? KnownMap;
+        if (board is not null)
+        {
+            if (_lastMap is null)
+            {
+                // 连续两帧一致才锁定 _lastMap 与 _boards 缓存，避免单帧误识锁死整局。
+                if (_pendingMap == board.MapId) { _lastMap = board.MapId; _pendingMap = null; }
+                else _pendingMap = board.MapId;
+            }
+            else if (KnownMap is not null && KnownMap != _lastMap && board.MapId == KnownMap)
+            {
+                _lastMap = KnownMap;
+                _pendingMap = null;
+            }
+            bool mapConfirmed = (_lastMap is not null && board.MapId == _lastMap) || (KnownMap is not null && board.MapId == KnownMap);
+            if (!BossRound && mapConfirmed && (board.Camera == BoardCamera.Expanded) == shopVisible)
+                _boards[key] = board;
+        }
+        var resultMap = board?.MapId ?? mapHint;
         var hidden = shop.Select(i => new RectangleF((float)i.CardRegion.X, (float)i.CardRegion.Y,
             (float)i.CardRegion.Width, (float)i.CardRegion.Height)).ToList();
         if (cursorRegion is { } cursor) hidden.Add(cursor);
@@ -215,7 +242,7 @@ public sealed partial class FieldReader : IDisposable
             cards = current.Where(p => _names.Contains(p.Value.Name)).ToDictionary(p => p.Key, p => p.Value.Name);
         }
         else if (readShop) _shopCards.Clear();
-        return new(at, true, _lastMap, economy.Round, cells,
+        return new(at, true, resultMap, economy.Round, cells,
             cards, economy.Money) { PanelOperator = drag, Equipment = equipment,
                 Sprites = ReadSprites(boardFrame, cells), Geometry = _frameGeometry, Summons = Summons };
     }
@@ -292,11 +319,21 @@ public sealed partial class FieldReader : IDisposable
         _cellGeometry.Clear();
         var cells = new Dictionary<FieldCell, int>();
         var camera = board ?? cameraOnly;
-        bool expanded = camera?.Camera == BoardCamera.Expanded || camera is null && shopVisible;
+        if (camera is not null)
+        {
+            _lastCamera = camera.Camera;
+            _lastCameraSize = (bitmap.Width, bitmap.Height);
+        }
+        // 本帧未拟合出镜头（如拖拽绿格预览/动画帧）时优先沿用同分辨率上次实测确认的镜头，避免随抖动的 shopVisible 硬切投影。
+        bool expanded = camera is not null
+            ? camera.Camera == BoardCamera.Expanded
+            : _lastCameraSize == (bitmap.Width, bitmap.Height) && _lastCamera is { } cachedCamera
+                ? cachedCamera == BoardCamera.Expanded
+                : shopVisible;
         // 就绪主画面的镜头可确定格坐标；本帧颜色不明确时仍用本局已知地图过滤。
         var projection = camera?.Projection ?? _projections[expanded];
         var anchors = new Dictionary<FieldCell, (double X, double Y)>();
-        var mapId = board?.MapId ?? _lastMap ?? KnownMap;
+        var mapId = board?.MapId ?? KnownMap ?? _lastMap;
         var map = mapId is null ? null : _maps.Find(mapId);
         double width = bitmap.Width, height = bitmap.Height;
         // 最下面的第 4 行只放装备，不生成干员观测或身份裁块。

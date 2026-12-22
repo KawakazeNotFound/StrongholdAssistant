@@ -677,22 +677,40 @@ public class OcrScannerService : IDisposable
     {
         int width = image.Width, height = image.Height;
         double scale = Math.Min(width / 1920d, height / 1080d);
-        var pixels = new byte[32 * 20 * 3];
+        const int cols = 32, rows = 20, regionBytes = cols * rows * 3;
+        var pixels = new byte[regionBytes * 2];
         int index = 0;
-        for (int row = 0; row < 20; row++) for (int col = 0; col < 32; col++)
-        {
-            var c = image.GetPixel((int)(width - (300 - (col + .5) * 300 / 32) * scale),
-                (int)((100 + (row + .5) * 160 / 20) * scale));
-            pixels[index++] = c.R; pixels[index++] = c.G; pixels[index++] = c.B;
-        }
-        // 只复用就绪控件这一小块画面；弹窗遮盖或明暗变化会重新 OCR，不能用整局状态代替当前画面。
-        bool same = _boardSurfaceSize == (width, height) && _boardSurfacePixels is { } old
-            && pixels.Zip(old, (a, b) => Math.Abs(a - b)).Average() < 2;
+        // 分开采样左侧奖励横幅区（width-620..width-300）与右侧就绪控件区（width-300..width），避免任一区域变化被平均稀释。
+        SampleRegion(width - 620 * scale, width - 300 * scale);
+        SampleRegion(width - 300 * scale, width);
+        bool same = _boardSurfaceSize == (width, height) && _boardSurfacePixels is { } old && old.Length == pixels.Length
+            && AverageDiff(old, 0, regionBytes) < 2 && AverageDiff(old, regionBytes, regionBytes) < 2;
         if (same) return;
         var boardSurface = new BoardSurfaceReader(_ocrEngine);
         BoardMainScreenVisible = await boardSurface.IsMainScreenAsync(frame, image, width, height);
         BoardPromoVisible = boardSurface.PromoBannerVisible;
         _boardSurfacePixels = pixels; _boardSurfaceSize = (width, height);
+
+        void SampleRegion(double x0, double x1)
+        {
+            for (int row = 0; row < rows; row++)
+            {
+                int y = Math.Clamp((int)((80 + (row + .5) * 190 / rows) * scale), 0, height - 1);
+                for (int col = 0; col < cols; col++)
+                {
+                    int x = Math.Clamp((int)(x0 + (x1 - x0) * (col + .5) / cols), 0, width - 1);
+                    var c = image.GetPixel(x, y);
+                    pixels[index++] = c.R; pixels[index++] = c.G; pixels[index++] = c.B;
+                }
+            }
+        }
+
+        double AverageDiff(byte[] oldPixels, int offset, int length)
+        {
+            long sum = 0;
+            for (int i = offset; i < offset + length; i++) sum += Math.Abs(pixels[i] - oldPixels[i]);
+            return (double)sum / length;
+        }
     }
 
     private void PublishShopItems(IReadOnlyList<ShopItem> items, bool shopVisible, DateTimeOffset capturedAt)

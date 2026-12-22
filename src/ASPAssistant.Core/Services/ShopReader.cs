@@ -5,6 +5,7 @@ using System.Drawing;
 // 2026-11-12：输出商店识别失败步骤及测得缩放，供宿主保存诊断。
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using ASPAssistant.Core.Models;
 
 namespace ASPAssistant.Core.Services;
@@ -20,13 +21,28 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
     private int _emptyReadings;
     private byte[]? _lastNameInput;
     private IReadOnlyList<OcrTextResult> _lastNameTexts = [];
+    private byte[]? _lastFastInput;
+    private (int Width, int Height) _lastFastSize;
+    private double _lastFastScale;
+    private ShopItem[] _lastFastItems = [];
     private double? _confirmedUiScale;
     private (int Width, int Height) _confirmedSize;
-    internal void InvalidateNames() => _lastNameInput = null;
+    internal void InvalidateNames()
+    {
+        _lastNameInput = null;
+        _lastFastInput = null;
+    }
+    private double? TryGetConfirmedUiScale(int width, int height)
+        => _confirmedSize == (width, height) ? _confirmedUiScale : null;
     public bool ReadPrices { get; set; }
     public int[] EmptySlots { get; private set; } = [];
     internal bool NeedsEmptyConfirmation => _emptyReadings == 1;
     private readonly string[] _names = catalogNames.OrderByDescending(n => n.Length).ToArray();
+    private readonly (string Name, string Normalized)[] _normalizedNames = catalogNames
+        .OrderByDescending(n => n.Length)
+        .Select(n => (n, CardNameMatcher.Normalize(n)))
+        .Where(p => p.Item2.Length > 0)
+        .ToArray();
     private readonly CardNameMatcher _matcher = new(catalogNames);
     private volatile GameShopTheme _theme = GameShopTheme.Terminal;
     public GameShopTheme Theme { get => _theme; set => _theme = value; }
@@ -96,7 +112,7 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         double k = GameUiScale.Shop(workingImage);
         double scale = Math.Min(width / 1920.0, height / 1080.0);
         bool hasCards = ShopLayout.HasCards(workingImage, k, theme);
-        if (!hasCards && _confirmedUiScale is double prevK && _confirmedSize == (width, height)
+        if (!hasCards && TryGetConfirmedUiScale(width, height) is double prevK
             && ShopLayout.HasCards(workingImage, prevK, theme))
         {
             AppLogger.Info("Shop", $"UI 缩放回退: 测得={k:F3} -> 已确认={prevK:F3}");
@@ -151,61 +167,89 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         bool fastMatched = false;
         if (theme == GameShopTheme.Terminal && HasVisibleCards && enlarged is null)
         {
+            int inset = Size(32);
             int controlLeft = Math.Clamp(ShopX(762), 0, width);
             int controlTop = Math.Clamp(ShopY(1000), 0, height);
             int controlW = Math.Clamp(Size(136), 0, width - controlLeft);
             int controlH = Math.Clamp(Size(54), 0, height - controlTop);
-            if (controlW > 0 && controlH > 0)
+            int nameX = Math.Clamp(ShopX(-600) + inset, 0, width);
+            int nameRight = Math.Clamp(ShopX(5 * 220 - 600) + inset + Size(180), nameX, width);
+            int nameY = Math.Clamp(nameTop, 0, height);
+            int nameBottom = Math.Clamp(nameTop + nameHeight, nameY, height);
+            var controlRect = new Rectangle(controlLeft, controlTop, controlW, controlH);
+            var nameRect = new Rectangle(nameX, nameY, nameRight - nameX, nameBottom - nameY);
+            if (controlW > 0 && controlH > 0 && nameRect.Width > 0 && nameRect.Height > 0)
             {
-                var controlLines = await engine.RecognizeLineAsync(screenshot, controlLeft, controlTop, controlW, controlH);
-                if (controlLines.Any(t => t.Text.Contains("收起", StringComparison.Ordinal)))
+                var fastSignature = CaptureFastSignature(workingImage, nameRect, controlRect);
+                if (_lastFastItems.Length > 0 && _lastFastSize == (width, height)
+                    && Math.Abs(_lastFastScale - k) < 1e-6 && fastSignature.AsSpan().SequenceEqual(_lastFastInput))
                 {
-                    var fastItems = new List<ShopItem>();
-                    bool fastIncomplete = false;
-                    int inset = Size(32);
-                    for (int slot = 5; slot >= 0; slot--)
+                    items = _lastFastItems.Select(i => new ShopItem { Name = i.Name, OcrRegion = i.OcrRegion }).ToList();
+                    fastMatched = true;
+                }
+                else
+                {
+                    var controlLines = await engine.RecognizeLineAsync(screenshot, controlLeft, controlTop, controlW, controlH);
+                    if (controlLines.Any(t => t.Text.Contains("收起", StringComparison.Ordinal)))
                     {
-                        if (UpgradePanel(slot)) break;
-                        int left = ShopX(slot * 220 - 600);
-                        if (IsSlotNameDark(left)) continue;
-                        int boxX = Math.Clamp(left + inset, 0, width);
-                        int boxY = Math.Clamp(nameTop, 0, height);
-                        int boxW = Math.Clamp(Size(180), 0, width - boxX);
-                        int boxH = Math.Clamp(nameHeight, 0, height - boxY);
-                        if (boxW == 0 || boxH == 0)
+                        var fastItems = new List<ShopItem>();
+                        bool fastIncomplete = false;
+                        for (int slot = 5; slot >= 0; slot--)
                         {
-                            if (ShopLayout.HasCard(workingImage, k, theme, slot)) { fastIncomplete = true; break; }
-                            continue;
-                        }
-                        var lineResults = await engine.RecognizeLineAsync(screenshot, boxX, boxY, boxW, boxH);
-                        string? matched = _matcher.MatchSingleSlot(string.Concat(lineResults.Select(t => t.Text)));
-                        if (matched is null)
-                        {
-                            using var enhancedCrop = RenderTerminalEnhancedCrop(workingImage, boxX, boxY, boxW, boxH);
-                            using var enhancedBytes = new MemoryStream();
-                            enhancedCrop.Save(enhancedBytes, ImageFormat.Bmp);
-                            var enhancedResults = await engine.RecognizeLineAsync(
-                                enhancedBytes.ToArray(), 0, 0, enhancedCrop.Width, enhancedCrop.Height);
-                            matched = _matcher.MatchSingleSlot(string.Concat(enhancedResults.Select(t => t.Text)));
-                        }
-                        if (matched is not null)
-                        {
-                            fastItems.Add(new ShopItem
+                            if (UpgradePanel(slot)) break;
+                            int left = ShopX(slot * 220 - 600);
+                            if (IsSlotNameDark(left)) continue;
+                            int boxX = Math.Clamp(left + inset, 0, width);
+                            int boxY = Math.Clamp(nameTop, 0, height);
+                            int boxW = Math.Clamp(Size(180), 0, width - boxX);
+                            int boxH = Math.Clamp(nameHeight, 0, height - boxY);
+                            if (boxW == 0 || boxH == 0)
                             {
-                                Name = matched,
-                                OcrRegion = ((double)boxX / width, (double)boxY / height, (double)boxW / width, (double)boxH / height),
-                            });
+                                if (ShopLayout.HasCard(workingImage, k, theme, slot)) { fastIncomplete = true; break; }
+                                continue;
+                            }
+                            var lineResults = await engine.RecognizeLineAsync(screenshot, boxX, boxY, boxW, boxH);
+                            string? matched = _matcher.MatchSingleSlot(string.Concat(lineResults.Select(t => t.Text)));
+                            if (matched is null)
+                            {
+                                using var enhancedCrop = RenderTerminalEnhancedCrop(workingImage, boxX, boxY, boxW, boxH);
+                                using var enhancedBytes = new MemoryStream();
+                                enhancedCrop.Save(enhancedBytes, ImageFormat.Bmp);
+                                var enhancedResults = await engine.RecognizeLineAsync(
+                                    enhancedBytes.ToArray(), 0, 0, enhancedCrop.Width, enhancedCrop.Height);
+                                matched = _matcher.MatchSingleSlot(string.Concat(enhancedResults.Select(t => t.Text)));
+                            }
+                            if (matched is not null)
+                            {
+                                fastItems.Add(new ShopItem
+                                {
+                                    Name = matched,
+                                    OcrRegion = ((double)boxX / width, (double)boxY / height, (double)boxW / width, (double)boxH / height),
+                                });
+                            }
+                            else if (ShopLayout.HasCard(workingImage, k, theme, slot))
+                            {
+                                fastIncomplete = true;
+                                break;
+                            }
                         }
-                        else if (ShopLayout.HasCard(workingImage, k, theme, slot))
+                        if (!fastIncomplete && fastItems.Count > 0)
                         {
-                            fastIncomplete = true;
-                            break;
+                            items = fastItems.OrderBy(i => i.OcrRegion.X).ToList();
+                            _lastFastInput = fastSignature;
+                            _lastFastSize = (width, height);
+                            _lastFastScale = k;
+                            _lastFastItems = items.Select(i => new ShopItem { Name = i.Name, OcrRegion = i.OcrRegion }).ToArray();
+                            fastMatched = true;
+                        }
+                        else
+                        {
+                            _lastFastInput = null;
                         }
                     }
-                    if (!fastIncomplete && fastItems.Count > 0)
+                    else
                     {
-                        items = fastItems.OrderBy(i => i.OcrRegion.X).ToList();
-                        fastMatched = true;
+                        _lastFastInput = null;
                     }
                 }
             }
@@ -289,7 +333,7 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         }
         if (!opened)
         {
-            if (!HasVisibleCards && _confirmedUiScale is double closedK && _confirmedSize == (width, height))
+            if (!HasVisibleCards && TryGetConfirmedUiScale(width, height) is double closedK)
                 UiScale = closedK;
             // 没找到「收起」时商店未打开，属于正常画面，不上报识别失败。
             _emptyReadings = 0;
@@ -357,10 +401,9 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
                     int lineWidth = Size(lineWidthPx);
                     var results = await engine.RecognizeLineAsync(ocrInput, (left + inset) * 2,
                         (nameTop - canvasTop) * 2, lineWidth * 2, nameHeight * 2);
-                    // Observed on the 720p frozen sample; correct whole names,
-                    // not individual glyphs or approximate catalogue neighbours.
+                    // 常见错字归一化统一由 CardNameMatcher.Normalize 处理。
                     var lines = results.Select(t => new OcrTextResult(
-                        t.Text.Replace("斯卡菜", "斯卡蒂").Replace("复泰", "复奏"),
+                        t.Text,
                         ((left + inset) * 2, (nameTop - canvasTop) * 2, lineWidth * 2, nameHeight * 2))).ToList();
                     var matches = MatchNames(lines, width, height, canvasTop, _names);
                     if (matches.Count == 0) continue;
@@ -376,7 +419,7 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         AllItems = ShopLayout.Snap(items, width, height, k, theme);
         // 卡片少时长边检测会漏掉整个商店；已读到收起控件和槽内名称也能确认展开。
         HasVisibleCards |= AllItems.Count > 0;
-        if (!HasVisibleCards && AllItems.Count == 0 && _confirmedUiScale is double soldOutK && _confirmedSize == (width, height))
+        if (!HasVisibleCards && AllItems.Count == 0 && TryGetConfirmedUiScale(width, height) is double soldOutK)
         {
             k = soldOutK;
             UiScale = soldOutK;
@@ -414,6 +457,31 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
             }
         }
         return AllItems.Where(i => trackedNames.Contains(i.Name)).ToArray();
+    }
+
+    private static byte[] CaptureFastSignature(Bitmap source, Rectangle nameRect, Rectangle controlRect)
+    {
+        int nameLen = nameRect.Width * nameRect.Height * 4;
+        int controlLen = controlRect.Width * controlRect.Height * 4;
+        var buffer = new byte[nameLen + controlLen];
+        CopyRect(source, nameRect, buffer, 0);
+        CopyRect(source, controlRect, buffer, nameLen);
+        return buffer;
+
+        static void CopyRect(Bitmap image, Rectangle rect, byte[] destination, int offset)
+        {
+            var data = image.LockBits(rect, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            try
+            {
+                int rowBytes = rect.Width * 4;
+                for (int y = 0; y < rect.Height; y++)
+                    Marshal.Copy(data.Scan0 + y * data.Stride, destination, offset + y * rowBytes, rowBytes);
+            }
+            finally
+            {
+                image.UnlockBits(data);
+            }
+        }
     }
 
     private static Bitmap RenderTerminalEnhancedCrop(Bitmap source, int boxX, int boxY, int boxW, int boxH)
@@ -461,10 +529,8 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
             // Resolve against the whole catalogue before filtering tracking. Otherwise
             // tracking 维式重锤 would also match an untracked 终极维式重锤.
             var matches = new List<(string Name, int Start, int Length)>();
-            foreach (var name in _names)
+            foreach (var (name, candidate) in _normalizedNames)
             {
-                var candidate = CardNameMatcher.Normalize(name);
-                if (candidate.Length == 0) continue;
                 int start = value.IndexOf(candidate, StringComparison.Ordinal);
                 while (start >= 0)
                 {

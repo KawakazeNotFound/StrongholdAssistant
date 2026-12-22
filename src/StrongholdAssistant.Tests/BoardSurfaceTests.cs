@@ -108,7 +108,7 @@ public sealed class BoardSurfaceTests(EnemyRecognitionFixture fixture, ITestOutp
     }
 
     [Fact]
-    public async Task PromoBannerAllowsMainScreenAndSetsPromoFlag()
+    public async Task PromoBannerSetsPromoFlagWithoutReportingMainScreen()
     {
         var ocr = new Mock<IOcrEngine>();
         ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1620, 100, 300, 160))
@@ -124,12 +124,13 @@ public sealed class BoardSurfaceTests(EnemyRecognitionFixture fixture, ITestOutp
             g.FillRectangle(teal, 1300, 100, 200, 140);
         }
         var reader = new BoardSurfaceReader(ocr.Object);
-        Assert.True(await reader.IsMainScreenAsync([], bitmap, 1920, 1080));
+        Assert.False(await reader.IsMainScreenAsync([], bitmap, 1920, 1080));
         Assert.True(reader.PromoBannerVisible);
     }
 
     [Theory]
     [InlineData("当前无法进行选择")]
+    [InlineData("择奖励")]
     [InlineData("")]
     public async Task NonPromoFramesStayRejectedWithoutSettingPromoFlag(string bannerText)
     {

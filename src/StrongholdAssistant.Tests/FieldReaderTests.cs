@@ -344,4 +344,47 @@ public sealed class FieldReaderTests(EnemyRecognitionFixture fixture)
         Assert.Equal(1, cells[refCell]);
         Assert.Equal(0, cells[emptyCell]);
     }
+
+    [Fact]
+    public async Task NullBoardKeepsLastConfirmedCameraDespiteShopVisibleJitter()
+    {
+        using var reader = await Reader();
+        var bytes = File.ReadAllBytes(Sample("field-57.jpg"));
+        using var bitmap = new Bitmap(Sample("field-57.jpg"));
+        var board = new BoardRecognizer(Data).Recognize(bytes)!;
+        Assert.Equal(BoardCamera.Expanded, board.Camera);
+        reader.ReadCells(bitmap, board, true);
+        double confirmedBenchY = reader.OverlayGeometry!.Anchors[new("bench", 1, 0)].Y;
+
+        // 模拟 RecognizeDetailed 返回 null 且 shopVisible 单帧抖动为 false：应沿用同分辨率上次实测确认的 Expanded 镜头。
+        reader.ReadCells(bitmap, null, false);
+        double fallbackBenchY = reader.OverlayGeometry!.Anchors[new("bench", 1, 0)].Y;
+        Assert.True(Math.Abs(fallbackBenchY - confirmedBenchY) < 0.08,
+            $"bench Y jumped from {confirmedBenchY:F3} to {fallbackBenchY:F3}");
+        Assert.True(fallbackBenchY < 0.65, $"expected expanded bench Y (<0.65), got {fallbackBenchY:F3}");
+    }
+
+    [Fact]
+    public async Task Row0UnderCovenantBarDoesNotFabricateBadgeOnNoiseOrEmptyCell()
+    {
+        using var reader = await Reader();
+        using var frame = new Bitmap(1920, 1080);
+        reader.ReadCells(frame, null, true);
+        var cell = new FieldCell("board", 4, 0);
+        var anchor = reader.OverlayGeometry!.Anchors[cell];
+        int cx = (int)Math.Round(anchor.X * 1920);
+        int cy = (int)Math.Round(anchor.Y * 1080);
+        Assert.True(cy < 200);
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.Clear(Color.FromArgb(40, 40, 40));
+            // 仅绘制三段高对比竖条纹理（无角标与干员模型），不得凭低分模板捏造角标。
+            using var pen = new Pen(Color.FromArgb(190, 190, 190), 2);
+            for (int x = cx + 18; x < cx + 65; x += 4)
+                g.DrawLine(pen, x, cy + 55, x, cy + 115);
+        }
+        var cells = reader.ReadCells(frame, null, true);
+        Assert.Equal(0, cells[cell]);
+        Assert.DoesNotContain(cell, reader.OverlayGeometry!.Badges.Keys);
+    }
 }

@@ -51,26 +51,36 @@ public sealed partial class FieldReader
         }
         if (best is not null) return best;
 
-        // 角标完全被盟约圆环遮盖时，仅在三段身体轮廓与身体模型均显著高于空格后按模板定阶。
+        // 角标完全被盟约圆环遮盖时，仅在三段身体轮廓与身体模型均显著高于空格、且模板最高分与跨阶区分度达标后定阶。
         if (candidates.FirstOrDefault()?.Score is not >= .65) return null;
         double bx = cx * 1920 / width, by = (cy - lift) * 1080 / height;
         int e55 = EdgeBand(bodyPixels, bx, by, 55, 1920, 1080, 1);
         int e75 = EdgeBand(bodyPixels, bx, by, 75, 1920, 1080, 1);
         int e95 = EdgeBand(bodyPixels, bx, by, 95, 1920, 1080, 1);
         if (e55 < 45 || e75 < 45 || e95 < 45) return null;
+        const double minOccludedMatchScore = .45;
         int bestTier = 0;
         double bestMatch = 0;
+        double secondTierMatch = 0;
         for (int tier = 1; tier <= 6; tier++)
         {
             var match = _summonOperatorMatcher.MatchCellWidth(patch, tier,
                 _operatorTiers.Where(o => o.Tier == tier).Select(o => o.Name).ToArray());
-            if (match.Candidates.FirstOrDefault() is { } top && top.Score > bestMatch)
+            if (match.Candidates.FirstOrDefault() is not { } top) continue;
+            if (top.Score > bestMatch)
             {
+                secondTierMatch = bestMatch;
                 bestMatch = top.Score;
                 bestTier = tier;
             }
+            else if (top.Score > secondTierMatch)
+            {
+                secondTierMatch = top.Score;
+            }
         }
-        return bestTier == 0 ? null : new FieldBadge(cx, cy - lift, bestTier, bestMatch, 44 * scale);
+        return bestTier == 0 || bestMatch < minOccludedMatchScore || bestMatch - secondTierMatch < SpriteMatcher.AutoFillGap
+            ? null
+            : new FieldBadge(cx, cy - lift, bestTier, bestMatch, 44 * scale);
     }
 
     private bool HasModelBodyEvidence(Mat image, FieldCell cell, FieldBadge badge)

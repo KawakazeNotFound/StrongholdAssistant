@@ -2,7 +2,7 @@ using System.Drawing;
 
 namespace ASPAssistant.Core.Services;
 
-/// <summary>只有右上角就绪控件或「请选择奖励」横幅仍可见的主画面允许画路线与识别商店。</summary>
+/// <summary>主画面判定仅依据右上角「就绪」控件；「请选择奖励」横幅通过 <see cref="PromoBannerVisible"/> 独立暴露。</summary>
 public sealed class BoardSurfaceReader(IOcrEngine ocr)
 {
     public string RawText { get; private set; } = "";
@@ -22,7 +22,7 @@ public sealed class BoardSurfaceReader(IOcrEngine ocr)
         if (ContainsPromoPrompt(texts))
         {
             PromoBannerVisible = true;
-            return true;
+            return false;
         }
         // 仅在缺少「就绪」且像素预筛命中青绿信息横幅时才补做一次 OCR，避免拖慢战斗/菜单帧。
         if (bitmap is not null && !HasPromoBannerPixels(bitmap, scale)) return false;
@@ -34,18 +34,14 @@ public sealed class BoardSurfaceReader(IOcrEngine ocr)
         if (!ContainsPromoPrompt(promoTexts)) return false;
         RawText = string.Join(" | ", promoTexts.Select(t => t.Text));
         PromoBannerVisible = true;
-        return true;
+        return false;
     }
 
     private static bool ContainsReady(IReadOnlyList<OcrTextResult> texts)
         => texts.Any(t => t.Text.Replace(" ", "").Contains("就绪", StringComparison.Ordinal));
 
     private static bool ContainsPromoPrompt(IReadOnlyList<OcrTextResult> texts)
-        => texts.Any(t =>
-        {
-            string s = t.Text.Replace(" ", "");
-            return s.Contains("选择奖励", StringComparison.Ordinal) || s.Contains("择奖励", StringComparison.Ordinal);
-        });
+        => texts.Any(t => t.Text.Replace(" ", "").Contains("选择奖励", StringComparison.Ordinal));
 
     private static bool HasPromoBannerPixels(Bitmap image, double scale)
     {
