@@ -35,7 +35,148 @@ internal sealed partial class AlphaArkShopPolicy
         simReq["steps"] = steps + 1;
     }
 
+    private static HashSet<int> ReadIntSet(JsonNode? node)
+    {
+        var set = new HashSet<int>();
+        if (node is JsonArray arr)
+        {
+            foreach (var n in arr)
+            {
+                if (n is JsonValue nv && nv.TryGetValue<int>(out int val))
+                    set.Add(val);
+            }
+        }
+        return set;
+    }
+
+    private static HashSet<(int Col, int Row)> CollectOccupiedBoardCells(JsonArray board)
+    {
+        var occupied = new HashSet<(int Col, int Row)>();
+        foreach (var b in board)
+        {
+            if (b?["cell"] is JsonArray cellArr && cellArr.Count == 2
+                && cellArr[0] is JsonValue cx && cx.TryGetValue<int>(out int bc)
+                && cellArr[1] is JsonValue cy && cy.TryGetValue<int>(out int br))
+                occupied.Add((bc, br));
+        }
+        return occupied;
+    }
+
+    // Match Act::Field(u) scan order in engine/src/econ/cands.rs:421 (r in 9..=12, c in 2..=10)
+    // mapped through alphaark_cpu.rs:39-45: row = MaxBoardRow..0, col = 0..MaxBoardCol.
+    private static (int Col, int Row)? FindFirstFreeBoardCell(HashSet<(int Col, int Row)> occupied)
+    {
+        for (int r = MaxBoardRow; r >= 0; r--)
+        {
+            for (int c = 0; c <= MaxBoardCol; c++)
+            {
+                if (!occupied.Contains((c, r)))
+                    return (c, r);
+            }
+        }
+        return null;
+    }
+
+    private static int FindFirstFreeSlot(JsonArray array, int slotCount, HashSet<int> unknownSlots)
+    {
+        var usedSlots = new HashSet<int>(unknownSlots);
+        foreach (var item in array)
+        {
+            if (item?["slot"] is JsonValue sv && sv.TryGetValue<int>(out int s))
+                usedSlots.Add(s);
+        }
+        for (int s = 0; s < slotCount; s++)
+        {
+            if (!usedSlots.Contains(s))
+                return s;
+        }
+        return -1;
+    }
+
+    private static bool TryApplyFieldStep(
+        JsonObject simReq,
+        JsonArray simBoard,
+        JsonArray simBench,
+        JsonArray simFielded,
+        HashSet<int> fieldedSet,
+        int? deployCap,
+        int uid)
+    {
+        if (fieldedSet.Contains(uid)) return false;
+        if (deployCap.HasValue && simBoard.Count >= deployCap.Value) return false;
+        var piece = FindAndRemoveByUid(simBench, uid);
+        if (piece is null) return false;
+
+        var freeCell = FindFirstFreeBoardCell(CollectOccupiedBoardCells(simBoard));
+        if (freeCell is not { } fc)
+        {
+            simBench.Add(piece);
+            return false;
+        }
+
+        piece.Remove("slot");
+        piece["cell"] = new JsonArray(fc.Col, fc.Row);
+        piece["dir"] = "right";
+        simBoard.Add(piece);
+        simFielded.Add(uid);
+        fieldedSet.Add(uid);
+        IncrementSteps(simReq);
+        return true;
+    }
+
+    private static bool TryApplyBenchStep(
+        JsonObject simReq,
+        JsonArray simBoard,
+        JsonArray simBench,
+        JsonArray simBenched,
+        HashSet<int> benchedSet,
+        HashSet<int> unknownBenchSet,
+        int uid)
+    {
+        if (benchedSet.Contains(uid)) return false;
+        int freeSlot = FindFirstFreeSlot(simBench, BenchSlots, unknownBenchSet);
+        if (freeSlot < 0) return false;
+
+        var piece = FindAndRemoveByUid(simBoard, uid);
+        if (piece is null) return false;
+
+        piece.Remove("cell");
+        piece.Remove("dir");
+        piece["slot"] = freeSlot;
+        simBench.Add(piece);
+        simBenched.Add(uid);
+        benchedSet.Add(uid);
+        IncrementSteps(simReq);
+        return true;
+    }
+
+    private static void AddBenchMoves(JsonArray simBench, AlphaArkRankBuildResult built, List<PlacementMove> moves)
+    {
+        foreach (var entry in simBench)
+        {
+            if (entry is not JsonObject obj
+                || obj["uid"] is not JsonValue uv || !uv.TryGetValue<int>(out int bUid)
+                || obj["slot"] is not JsonValue sv || !sv.TryGetValue<int>(out int bSlot))
+                continue;
+            if (built.UidToCell.TryGetValue(bUid, out var origCell) && origCell.Zone == "board"
+                && built.UidToOperatorName.TryGetValue(bUid, out var opName))
+            {
+                moves.Add(new PlacementMove(opName, origCell, new("bench", bSlot + 1, 0), null));
+            }
+        }
+    }
+
     internal static FoldedPlacementResult FoldPlacementPlan(
+        JsonElement initialTop,
+        AlphaArkRankBuildResult built,
+        Func<JsonObject, JsonElement> callEngine,
+        int maxSteps = DefaultMaxFoldedSteps,
+        AlphaArkLayoutCache? layoutCache = null,
+        string variant = "",
+        Func<bool>? isStale = null) =>
+        FoldPlacementPlanWithStop(initialTop, built, callEngine, maxSteps, layoutCache, variant, isStale).Result;
+
+    internal static (FoldedPlacementResult Result, JsonElement? StopAction) FoldPlacementPlanWithStop(
         JsonElement initialTop,
         AlphaArkRankBuildResult built,
         Func<JsonObject, JsonElement> callEngine,
@@ -47,7 +188,7 @@ internal sealed partial class AlphaArkShopPolicy
         int initialUid = GetActionUid(initialTop);
         string currentKind = GetActionKind(initialTop);
         if (currentKind is not ("field" or "bench") || built.Request is null)
-            return new(null, null, 0, null);
+            return (new(null, null, 0, null), null);
 
         var simReq = built.Request.DeepClone().AsObject();
         var simBoard = simReq["board"]?.AsArray() ?? [];
@@ -57,115 +198,40 @@ internal sealed partial class AlphaArkShopPolicy
         simReq["fielded"] = simFielded;
         simReq["benched"] = simBenched;
 
-        var unknownBenchSet = new HashSet<int>();
-        if (simReq["unknown_bench"] is JsonArray ubArr)
-        {
-            foreach (var n in ubArr)
-            {
-                if (n is JsonValue nv && nv.TryGetValue<int>(out int slot))
-                    unknownBenchSet.Add(slot);
-            }
-        }
-
+        var unknownBenchSet = ReadIntSet(simReq["unknown_bench"]);
         int? deployCap = simReq["cap"] is JsonValue capVal && capVal.TryGetValue<int>(out int parsedCap)
             ? parsedCap
             : null;
 
-        var fieldedSet = new HashSet<int>();
-        foreach (var n in simFielded)
-            if (n is JsonValue nv && nv.TryGetValue<int>(out int u)) fieldedSet.Add(u);
-        var benchedSet = new HashSet<int>();
-        foreach (var n in simBenched)
-            if (n is JsonValue nv && nv.TryGetValue<int>(out int u)) benchedSet.Add(u);
+        var fieldedSet = ReadIntSet(simFielded);
+        var benchedSet = ReadIntSet(simBenched);
 
         var fieldedNames = new List<string>();
+        var fieldedOrder = new List<int>();
         var benchedNames = new List<string>();
         var currentTop = initialTop;
         string? stopKind = null;
+        JsonElement? stopAction = null;
 
         for (int step = 0; step < maxSteps; step++)
         {
             if (isStale?.Invoke() == true)
-                return new(null, null, 0, "stale");
+                return (new(null, null, 0, "stale"), null);
             string kind = GetActionKind(currentTop);
             int uid = GetActionUid(currentTop);
             if (uid < 0) break;
 
             if (kind == "field")
             {
-                if (fieldedSet.Contains(uid)) break;
-                if (deployCap.HasValue && simBoard.Count >= deployCap.Value) break;
-                var piece = FindAndRemoveByUid(simBench, uid);
-                if (piece is null) break;
-
-                var occupied = new HashSet<(int Col, int Row)>();
-                foreach (var b in simBoard)
-                {
-                    if (b?["cell"] is JsonArray cellArr && cellArr.Count == 2
-                        && cellArr[0] is JsonValue cx && cx.TryGetValue<int>(out int bc)
-                        && cellArr[1] is JsonValue cy && cy.TryGetValue<int>(out int br))
-                        occupied.Add((bc, br));
-                }
-
-                // Match Act::Field(u) scan order in engine/src/econ/cands.rs:421 (r in 9..=12, c in 2..=10)
-                // mapped through alphaark_cpu.rs:39-45: row = MaxBoardRow..0, col = 0..MaxBoardCol.
-                (int Col, int Row)? freeCell = null;
-                for (int r = MaxBoardRow; r >= 0 && freeCell is null; r--)
-                {
-                    for (int c = 0; c <= MaxBoardCol; c++)
-                    {
-                        if (!occupied.Contains((c, r)))
-                        {
-                            freeCell = (c, r);
-                            break;
-                        }
-                    }
-                }
-                if (freeCell is not { } fc)
-                {
-                    simBench.Add(piece);
+                if (!TryApplyFieldStep(simReq, simBoard, simBench, simFielded, fieldedSet, deployCap, uid))
                     break;
-                }
-
-                piece.Remove("slot");
-                piece["cell"] = new JsonArray(fc.Col, fc.Row);
-                piece["dir"] = "right";
-                simBoard.Add(piece);
-                simFielded.Add(uid);
-                fieldedSet.Add(uid);
-                IncrementSteps(simReq);
+                fieldedOrder.Add(uid);
                 fieldedNames.Add(built.UidToOperatorName.GetValueOrDefault(uid) ?? "干员");
             }
             else if (kind == "bench")
             {
-                if (benchedSet.Contains(uid)) break;
-                var usedSlots = new HashSet<int>(unknownBenchSet);
-                foreach (var b in simBench)
-                {
-                    if (b?["slot"] is JsonValue sv && sv.TryGetValue<int>(out int s))
-                        usedSlots.Add(s);
-                }
-                int freeSlot = -1;
-                for (int s = 0; s < BenchSlots; s++)
-                {
-                    if (!usedSlots.Contains(s))
-                    {
-                        freeSlot = s;
-                        break;
-                    }
-                }
-                if (freeSlot < 0) break;
-
-                var piece = FindAndRemoveByUid(simBoard, uid);
-                if (piece is null) break;
-
-                piece.Remove("cell");
-                piece.Remove("dir");
-                piece["slot"] = freeSlot;
-                simBench.Add(piece);
-                simBenched.Add(uid);
-                benchedSet.Add(uid);
-                IncrementSteps(simReq);
+                if (!TryApplyBenchStep(simReq, simBoard, simBench, simBenched, benchedSet, unknownBenchSet, uid))
+                    break;
                 benchedNames.Add(built.UidToOperatorName.GetValueOrDefault(uid) ?? "干员");
             }
             else
@@ -174,7 +240,7 @@ internal sealed partial class AlphaArkShopPolicy
             }
 
             if (isStale?.Invoke() == true)
-                return new(null, null, 0, "stale");
+                return (new(null, null, 0, "stale"), null);
             JsonElement nextRank;
             try { nextRank = callEngine(simReq); }
             catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
@@ -188,32 +254,116 @@ internal sealed partial class AlphaArkShopPolicy
             currentTop = nextRanked[0];
             stopKind = GetActionKind(currentTop);
             if (stopKind is not ("field" or "bench"))
+            {
+                stopAction = currentTop;
                 break;
+            }
         }
 
         int totalSteps = fieldedNames.Count + benchedNames.Count;
         if (totalSteps == 0)
-            return new(null, null, 0, stopKind);
+            return (new(null, null, 0, stopKind), stopAction);
 
         var moves = new List<PlacementMove>();
         if (isStale?.Invoke() == true)
-            return new(null, null, 0, "stale");
-        if (built.Map.Length > 0 && simBoard.Count > 0)
-        {
-            if (ResolveLayoutMoves(simReq, built, callEngine, variant, fieldUid: null, layoutCache) is { Length: > 0 } boardMoves)
-                moves.AddRange(boardMoves);
-        }
+            return (new(null, null, 0, "stale"), null);
 
-        foreach (var entry in simBench)
+        if (stopKind == "end")
         {
-            if (entry is not JsonObject obj
-                || obj["uid"] is not JsonValue uv || !uv.TryGetValue<int>(out int bUid)
-                || obj["slot"] is not JsonValue sv || !sv.TryGetValue<int>(out int bSlot))
-                continue;
-            if (built.UidToCell.TryGetValue(bUid, out var origCell) && origCell.Zone == "board"
-                && built.UidToOperatorName.TryGetValue(bUid, out var opName))
+            if (built.Map.Length > 0 && simBoard.Count > 0)
             {
-                moves.Add(new PlacementMove(opName, origCell, new("bench", bSlot + 1, 0), null));
+                if (ResolveLayoutMoves(simReq, built, callEngine, variant, fieldUid: null, layoutCache) is { Length: > 0 } boardMoves)
+                    moves.AddRange(boardMoves);
+            }
+            AddBenchMoves(simBench, built, moves);
+        }
+        else if (totalSteps == 1 && fieldedNames.Count == 1)
+        {
+            // Mid-shop single field: use alphaark_cpu field_uid mode so staying board units are not reshuffled.
+            if (built.Map.Length > 0 && initialUid >= 0)
+            {
+                if (ResolveLayoutMoves(built.Request!, built, callEngine, variant, fieldUid: initialUid, layoutCache) is { Length: > 0 } fieldMoves)
+                {
+                    if (built.UidToCell.TryGetValue(initialUid, out var initCell)
+                        && fieldMoves.FirstOrDefault(m => m.From == initCell) is { } singleMove)
+                        moves.Add(singleMove);
+                    else
+                        moves.Add(fieldMoves[0]);
+                }
+            }
+        }
+        else if (totalSteps == 1 && benchedNames.Count == 1)
+        {
+            AddBenchMoves(simBench, built, moves);
+        }
+        else
+        {
+            // Mid-shop multi-step: emit ONLY delta moves (board->bench and bench->free board cell);
+            // never move staying board units.
+            AddBenchMoves(simBench, built, moves);
+
+            var preFieldReq = built.Request!.DeepClone().AsObject();
+            var preFieldBoard = new JsonArray();
+            var preFieldBench = preFieldReq["bench"]?.AsArray() ?? new JsonArray();
+            preFieldReq["board"] = preFieldBoard;
+            preFieldReq["bench"] = preFieldBench;
+
+            var newlyBenchedOrigUids = new HashSet<int>();
+            foreach (var entry in simBench)
+            {
+                if (entry is JsonObject obj && obj["uid"] is JsonValue uv && uv.TryGetValue<int>(out int bUid)
+                    && built.UidToCell.TryGetValue(bUid, out var oc) && oc.Zone == "board")
+                    newlyBenchedOrigUids.Add(bUid);
+            }
+
+            if (built.Request["board"] is JsonArray origBoard)
+            {
+                foreach (var node in origBoard)
+                {
+                    if (node is JsonObject obj && obj["uid"] is JsonValue uv && uv.TryGetValue<int>(out int bUid)
+                        && !newlyBenchedOrigUids.Contains(bUid))
+                        preFieldBoard.Add(obj.DeepClone());
+                }
+            }
+
+            var occupied = CollectOccupiedBoardCells(preFieldBoard);
+            foreach (int fUid in fieldedOrder)
+            {
+                if (!built.UidToCell.TryGetValue(fUid, out var origCell) || origCell.Zone != "bench")
+                    continue;
+                if (!built.UidToOperatorName.TryGetValue(fUid, out var opName))
+                    continue;
+
+                PlacementMove? chosenMove = null;
+                if (built.Map.Length > 0)
+                {
+                    if (ResolveLayoutMoves(preFieldReq, built, callEngine, variant, fieldUid: fUid, layoutCache) is { Length: > 0 } singleMoves)
+                    {
+                        var candidate = singleMoves.FirstOrDefault(m => m.From == origCell);
+                        if (candidate is not null && candidate.To.Zone == "board"
+                            && !occupied.Contains((candidate.To.Col, candidate.To.Row)))
+                        {
+                            chosenMove = candidate;
+                        }
+                    }
+                }
+
+                if (chosenMove is null && FindFirstFreeBoardCell(occupied) is { } fc)
+                    chosenMove = new PlacementMove(opName, origCell, new("board", fc.Col, fc.Row), "right");
+
+                if (chosenMove is not null)
+                {
+                    moves.Add(chosenMove);
+                    occupied.Add((chosenMove.To.Col, chosenMove.To.Row));
+                    var piece = FindAndRemoveByUid(preFieldBench, fUid);
+                    if (piece is not null)
+                    {
+                        piece.Remove("slot");
+                        piece["cell"] = new JsonArray(chosenMove.To.Col, chosenMove.To.Row);
+                        piece["dir"] = chosenMove.Facing ?? "right";
+                        preFieldBoard.Add(piece);
+                    }
+                }
             }
         }
 
@@ -250,7 +400,7 @@ internal sealed partial class AlphaArkShopPolicy
         }
         else
         {
-            string prefix = stopKind == "end" ? "最终布阵：" : "连续布阵：";
+            string prefix = stopKind == "end" ? "最终布阵：" : "中途布阵：";
             var parts = new List<string>(2);
             if (benchedNames.Count > 0)
                 parts.Add($"下场 {string.Join("、", benchedNames)}");
@@ -259,7 +409,7 @@ internal sealed partial class AlphaArkShopPolicy
             label = prefix + string.Join(" · ", parts);
         }
 
-        return new(label, orderedMoves, totalSteps, stopKind);
+        return (new(label, orderedMoves, totalSteps, stopKind), stopAction);
     }
 
     internal static PlacementMove[]? ParseLayoutPlan(JsonElement layoutResult, AlphaArkRankBuildResult built)

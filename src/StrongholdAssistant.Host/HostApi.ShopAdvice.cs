@@ -1,16 +1,39 @@
 using System.Text.Json;
 using ASPAssistant.Core.Models;
+using ASPAssistant.Core.Placement;
+using ASPAssistant.Core.Services;
 using Microsoft.ML.OnnxRuntime;
 
 namespace StrongholdAssistant.Host;
 
 public sealed partial class HostApi
 {
+    internal sealed record AlphaArkFinalLock(
+        string Engine,
+        string ModelsDir,
+        int Round,
+        string MapId,
+        ShopAdvice Advice,
+        PlacementMove[] TargetMoves,
+        int TotalUnits,
+        bool CapturedWhileShopOpen);
+
+    private readonly record struct FinalLockCaptureContext(
+        string Engine,
+        string ModelsDir,
+        int? Round,
+        string? MapId,
+        bool FinishedSpending,
+        bool IsPromoOffer,
+        int TotalUnits,
+        bool CapturedWhileShopOpen);
+
     private Lazy<ShopPolicy> _shopPolicy = null!;
     private AlphaArkShopPolicy _alphaArkPolicy = null!;
     private readonly object _shopModelGate = new();
     private string? _shopAdviceKey;
     private ShopAdvice? _lastShopAdvice;
+    private AlphaArkFinalLock? _alphaArkFinalLock;
     private long _shopRevision;
     private bool _shopClosed;
     private bool _shopEconomyStable;
@@ -100,6 +123,7 @@ public sealed partial class HostApi
 
     private ShopAdvice? ClearShopAdviceLocked()
     {
+        _alphaArkFinalLock = null;
         if (_shopAdviceKey == null && _lastShopAdvice == null) return null;
         _shopAdviceKey = null;
         _lastShopAdvice = null;
@@ -108,6 +132,146 @@ public sealed partial class HostApi
         _lastReadyShopSignature = null;
         _lastReadyRound = null;
         return new ShopAdvice(++_shopRevision, ActiveShopModelId, "unavailable", [], null, null);
+    }
+
+    private AlphaArkFinalLock? TryGetActiveFinalLockLocked(
+        string engine,
+        string modelsDir,
+        MatchState state,
+        ShopContext context,
+        bool shopCurrentlyOpen)
+    {
+        if (_alphaArkFinalLock is not { } locked)
+            return null;
+        int currTotalUnits = state.Units.Value?.Length ?? 0;
+        bool valid =
+            string.Equals(locked.Engine, engine, StringComparison.Ordinal)
+            && string.Equals(locked.ModelsDir, modelsDir, StringComparison.Ordinal)
+            && state.Round.Value == locked.Round
+            && string.Equals(state.MapId.Value, locked.MapId, StringComparison.Ordinal)
+            && state.Money.Value == 0
+            && (context.FreeRefreshCount ?? 0) == 0
+            && !context.IsPromoOffer
+            && !(locked.CapturedWhileShopOpen && !shopCurrentlyOpen)
+            && currTotalUnits <= locked.TotalUnits;
+        if (!valid)
+        {
+            _alphaArkFinalLock = null;
+            return null;
+        }
+        return locked;
+    }
+
+    private bool IsAlphaArkFinalLockActiveLocked(int? round, EconomyReading? economy, bool isPromoOffer)
+    {
+        if (_alphaArkFinalLock is not { } locked)
+            return false;
+        int? effectiveRound = round ?? _matchRest?.Economy.Round ?? _fieldTracker.State?.Round;
+        int? effectiveMoney = economy?.Money ?? Match.Economy?.Money;
+        int? effectiveFreeRefresh = economy?.FreeRefreshCount ?? _matchRest?.Economy.FreeRefreshCount;
+        return effectiveRound == locked.Round
+            && economy is { IsRest: true }
+            && effectiveMoney == 0
+            && (effectiveFreeRefresh ?? 0) == 0
+            && !isPromoOffer
+            && string.Equals(locked.Engine, Settings.ShopAdviceEngine, StringComparison.Ordinal)
+            && string.Equals(locked.ModelsDir, Settings.AlphaArkModelsDir, StringComparison.Ordinal);
+    }
+
+    internal static PlacementMove[] RebaseLockedMoves(PlacementMove[] targetMoves, MatchUnit[]? liveUnits)
+    {
+        var live = new List<(string Name, FieldCell Cell, bool IsBoard)>();
+        if (liveUnits is not null)
+        {
+            foreach (var u in liveUnits)
+            {
+                if (u.Operator.Value?.Name.Value is string opName
+                    && u.Zone.Value is string zone
+                    && u.Col.Value is int col
+                    && u.Row.Value is int row)
+                {
+                    live.Add((opName, new FieldCell(zone, col, row), string.Equals(zone, "board", StringComparison.Ordinal)));
+                }
+            }
+        }
+
+        var result = new PlacementMove[targetMoves.Length];
+        var targetMatched = new bool[targetMoves.Length];
+        var liveMatched = new bool[live.Count];
+
+        // Pass 1: exact in-place matches.
+        for (int i = 0; i < targetMoves.Length; i++)
+        {
+            var target = targetMoves[i];
+            for (int j = 0; j < live.Count; j++)
+            {
+                if (liveMatched[j]) continue;
+                if (string.Equals(live[j].Name, target.Operator, StringComparison.Ordinal)
+                    && live[j].Cell == target.To)
+                {
+                    result[i] = target with { From = target.To };
+                    targetMatched[i] = true;
+                    liveMatched[j] = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: remaining board then bench matches, preferring smallest Manhattan distance to target.To.
+        for (int i = 0; i < targetMoves.Length; i++)
+        {
+            if (targetMatched[i]) continue;
+            var target = targetMoves[i];
+            int bestIdx = -1;
+            bool bestIsBoard = false;
+            int bestDist = int.MaxValue;
+            for (int j = 0; j < live.Count; j++)
+            {
+                if (liveMatched[j]) continue;
+                if (!string.Equals(live[j].Name, target.Operator, StringComparison.Ordinal)) continue;
+                bool isBoard = live[j].IsBoard;
+                int dist = Math.Abs(live[j].Cell.Col - target.To.Col) + Math.Abs(live[j].Cell.Row - target.To.Row);
+                if (bestIdx < 0
+                    || (isBoard && !bestIsBoard)
+                    || (isBoard == bestIsBoard && dist < bestDist))
+                {
+                    bestIdx = j;
+                    bestIsBoard = isBoard;
+                    bestDist = dist;
+                }
+            }
+            if (bestIdx >= 0)
+            {
+                result[i] = target with { From = live[bestIdx].Cell };
+                targetMatched[i] = true;
+                liveMatched[bestIdx] = true;
+            }
+        }
+
+        // Pass 3: unmatched targets (e.g. transient OCR miss / mid-drag) retain original slot.
+        for (int i = 0; i < targetMoves.Length; i++)
+        {
+            if (!targetMatched[i])
+                result[i] = targetMoves[i];
+        }
+
+        return result;
+    }
+
+    internal static ShopAdvice BuildLockedFinalAdvice(long revision, AlphaArkFinalLock locked, MatchUnit[]? liveUnits)
+    {
+        var rebased = RebaseLockedMoves(locked.TargetMoves, liveUnits);
+        int remaining = rebased.Count(m => m.From != m.To);
+        string label = remaining == 0
+            ? "已按最终站位摆好，可点击准备"
+            : "结束回合（已锁定最终站位）";
+        return locked.Advice with
+        {
+            StateRevision = revision,
+            Action = locked.Advice.Action! with { Label = label },
+            Moves = rebased,
+            PlacementPhase = "final"
+        };
     }
 
     private void NotifyShopAdviceCleared(ShopAdvice? cleared)
@@ -138,6 +302,7 @@ public sealed partial class HostApi
         _priorAdviceMode = null;
         _lastKnownRemainingDeploy = null;
         _shopHistory.Clear();
+        _alphaArkRoundMemory.Reset();
         _alphaArkPolicy?.ClearLayoutCache();
         LeaveAdviceShop();
     }
@@ -219,6 +384,16 @@ public sealed partial class HostApi
     private static string? CurrentAlphaArkShopSignature(RestReading? rest) =>
         rest is null ? null : $"{rest.Economy.Round}|{string.Join(",", rest.Cards.Select(c => $"{c.Slot}:{c.Name}:{c.Price}"))}";
 
+    private int? ResolveDeployCapLocked(MatchState state, int? round)
+    {
+        if (round is int r && _matchRest?.Economy.RemainingDeploy is int realRd)
+            _lastKnownRemainingDeploy = (r, realRd);
+        int? effectiveRd = _matchRest?.Economy.RemainingDeploy
+            ?? (_lastKnownRemainingDeploy is { } prevRd && prevRd.Round == round ? prevRd.Value : null);
+        int? boardCount = state.Units.Value?.Count(u => u.Zone.Value == "board");
+        return boardCount.HasValue && effectiveRd.HasValue ? boardCount.Value + effectiveRd.Value : null;
+    }
+
     internal ShopContext ShopInputs(MatchState state)
     {
         int round = state.Round.Value!.Value;
@@ -229,12 +404,15 @@ public sealed partial class HostApi
         var core = goals.Where(id => _covenants.Any(c => c.BondType == "SEASON" && _ids[c.Name] == id)).ToArray();
         var secondary = goals.Where(id => _covenants.Any(c => c.BondType != "SEASON" && _ids[c.Name] == id)
             && !Match.Covenants.Any(c => c.Id == id && c.Incomplete)).ToArray();
-        int? cap = state.Units.Value?.Count(u => u.Zone.Value == "board") + _matchRest?.Economy.RemainingDeploy;
+        int? cap = ResolveDeployCapLocked(state, round);
         var history = Enumerable.Range(1, 3).Select(k => _shopHistory.GetValueOrDefault(round - k)).ToArray();
+        var (roundFielded, roundBenched) = _alphaArkRoundMemory.Snapshot(round);
         return new(_shopInitialHp, core.Length == 1 ? core[0] : null, secondary.Length == 1 ? secondary[0] : null,
             _shopActions, _shopBuys, _shopRefreshes, cap, history.Select(h => h.Loss).ToArray(), history.Select(h => h.Leaks).ToArray(),
             _equipmentSlot, _roundActionsComplete, _shopSells, _matchRest?.Economy.FreeRefreshCount,
-            _matchRest?.IsPromoOffer ?? false);
+            _matchRest?.IsPromoOffer ?? false,
+            RoundFielded: roundFielded,
+            RoundBenched: roundBenched);
     }
 
     internal Task UpdateShopAdviceAsync()
@@ -249,6 +427,8 @@ public sealed partial class HostApi
         bool useAlphaArk = false;
         MatchState state = null!;
         ShopContext context = null!;
+        ShopAdvice? lockedAdviceToPublish = null;
+        FinalLockCaptureContext? lockCapture = null;
         string? readySig = null;
         int? readyRound = null;
         long revision = 0;
@@ -281,9 +461,11 @@ public sealed partial class HostApi
                         else
                         {
                             string? currentSig = CurrentAlphaArkShopSignature(_matchRest);
-                            bool keepWhileUnstable = _lastShopAdvice?.Status == "ready" && currentSig != null
-                                && string.Equals(currentSig, _lastReadyShopSignature, StringComparison.Ordinal)
-                                && ++_alphaArkUnstableFrames < 3;
+                            bool keepWhileUnstable = _lastShopAdvice?.Status == "ready" && (
+                                IsAlphaArkFinalLockActiveLocked(_matchRest.Economy.Round, _matchRest.Economy, _matchRest.IsPromoOffer)
+                                || (currentSig != null
+                                    && string.Equals(currentSig, _lastReadyShopSignature, StringComparison.Ordinal)
+                                    && ++_alphaArkUnstableFrames < 3));
                             if (!keepWhileUnstable)
                             {
                                 statusReason = _matchRest.Economy.Money is null || _matchRest.Economy.Level is null
@@ -306,27 +488,65 @@ public sealed partial class HostApi
                 {
                     state = GetMatchState();
                     context = ShopInputs(state);
-                    var key = JsonSerializer.Serialize(new { engine, modelsDir, state, context }, JsonOptions);
-                    if (_shopAdviceKey != key)
+                    var activeLock = useAlphaArk
+                        ? TryGetActiveFinalLockLocked(engine, modelsDir, state, context, _alphaArkShopCurrentlyOpen)
+                        : null;
+                    if (activeLock is not null)
                     {
-                        bool keepReadyWhileUpdating = useAlphaArk && _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
-                        readySig = useAlphaArk ? CurrentAlphaArkShopSignature(_matchRest) : null;
+                        readySig = CurrentAlphaArkShopSignature(_matchRest);
                         readyRound = state.Round.Value;
-                        if (!keepReadyWhileUpdating)
+                        _shopAdviceKey = null;
+                        var preview = BuildLockedFinalAdvice(_shopRevision, activeLock, state.Units.Value);
+                        if (!SameAdviceContent(_lastShopAdvice, preview))
                         {
-                            bool shopOpen = _alphaArkShopCurrentlyOpen;
-                            cleared = ClearShopAdviceLocked();
-                            _alphaArkShopCurrentlyOpen = shopOpen;
+                            revision = ++_shopRevision;
+                            lockedAdviceToPublish = preview with { StateRevision = revision };
                         }
-                        _shopAdviceKey = key;
-                        revision = ++_shopRevision;
-                        shouldRun = true;
+                    }
+                    else
+                    {
+                        if (useAlphaArk)
+                        {
+                            bool finishedSpending = state.Money.Value == 0 && (context.FreeRefreshCount ?? 0) == 0;
+                            lockCapture = new FinalLockCaptureContext(
+                                engine,
+                                modelsDir,
+                                state.Round.Value,
+                                state.MapId.Value,
+                                finishedSpending,
+                                context.IsPromoOffer,
+                                state.Units.Value?.Length ?? 0,
+                                CapturedWhileShopOpen: _alphaArkShopCurrentlyOpen);
+                        }
+                        var key = JsonSerializer.Serialize(new { engine, modelsDir, state, context }, JsonOptions);
+                        if (_shopAdviceKey != key)
+                        {
+                            bool keepReadyWhileUpdating = useAlphaArk && _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
+                            readySig = useAlphaArk ? CurrentAlphaArkShopSignature(_matchRest) : null;
+                            readyRound = state.Round.Value;
+                            if (!keepReadyWhileUpdating)
+                            {
+                                bool shopOpen = _alphaArkShopCurrentlyOpen;
+                                cleared = ClearShopAdviceLocked();
+                                _alphaArkShopCurrentlyOpen = shopOpen;
+                            }
+                            _shopAdviceKey = key;
+                            revision = ++_shopRevision;
+                            shouldRun = true;
+                        }
                     }
                 }
             }
         }
         if (delegateCollapsed) return UpdateCollapsedAlphaArkPlacementAsync();
         NotifyAlphaArkStatus(statusPending, statusReason);
+        if (lockedAdviceToPublish is not null)
+        {
+            CompleteShopAdvicePublish(
+                revision, lockedAdviceToPublish, useAlphaArk: true, readySig, readyRound,
+                dedupeContent: false, collapsed: false, capture: null, preserveFinalLock: true);
+            return Task.CompletedTask;
+        }
         if (!shouldRun)
         {
             NotifyShopAdviceCleared(cleared);
@@ -372,7 +592,7 @@ public sealed partial class HostApi
                     { advice = new(revision, ShopPolicy.ModelId, "unavailable", ["model"], null, null); }
                 }
             }
-            CompleteShopAdvicePublish(revision, advice, useAlphaArk, readySig, readyRound, dedupeContent: false, collapsed: false);
+            CompleteShopAdvicePublish(revision, advice, useAlphaArk, readySig, readyRound, dedupeContent: false, collapsed: false, lockCapture);
         });
     }
 
@@ -383,7 +603,9 @@ public sealed partial class HostApi
         string? readySig,
         int? readyRound,
         bool dedupeContent,
-        bool collapsed)
+        bool collapsed,
+        FinalLockCaptureContext? capture = null,
+        bool preserveFinalLock = false)
     {
         bool emit;
         lock (_fieldGate)
@@ -395,6 +617,32 @@ public sealed partial class HostApi
             {
                 _lastReadyShopSignature = readySig;
                 _lastReadyRound = readyRound;
+                if (useAlphaArk && !preserveFinalLock && capture is { } c)
+                {
+                    if (advice.Action?.Kind == "end"
+                        && string.Equals(advice.PlacementPhase, "final", StringComparison.Ordinal)
+                        && advice.Moves is { Length: > 0 } lockMoves
+                        && c.FinishedSpending
+                        && !c.IsPromoOffer
+                        && c.Round is int lockRound
+                        && !string.IsNullOrEmpty(c.MapId)
+                        && c.TotalUnits > 0)
+                    {
+                        _alphaArkFinalLock = new AlphaArkFinalLock(
+                            c.Engine,
+                            c.ModelsDir,
+                            lockRound,
+                            c.MapId,
+                            advice,
+                            lockMoves.ToArray(),
+                            c.TotalUnits,
+                            c.CapturedWhileShopOpen);
+                    }
+                    else if (advice.Action?.Kind != "end")
+                    {
+                        _alphaArkFinalLock = null;
+                    }
+                }
             }
             else
             {
@@ -406,26 +654,27 @@ public sealed partial class HostApi
         if (!useAlphaArk) return;
         if (advice is { Moves: { Length: > 0 } moves })
         {
+            string? placementPhase = advice.PlacementPhase ?? (
+                advice.Status == "ready" && advice.Action?.Kind == "end" ? "final"
+                : advice.Status == "ready" && advice.Action?.Kind is not ("field" or "bench") ? "preview"
+                : null);
             string placementLabel;
             if (advice.Status == "ready")
             {
-                if (collapsed)
+                string actionLabel = advice.Action?.Label ?? advice.Action?.Kind ?? "决策";
+                placementLabel = placementPhase switch
                 {
-                    placementLabel = advice.Action?.Label ?? "推荐站位";
-                }
-                else
-                {
-                    string actionLabel = advice.Action?.Label ?? advice.Action?.Kind ?? "决策";
-                    placementLabel = advice.Action?.Kind is "field" or "bench" or "end"
-                        ? actionLabel
-                        : $"当前场上推荐站位（同时建议：{actionLabel}）";
-                }
+                    "midshop" => $"中途调整（先放空位，回合末再精摆）：{actionLabel}",
+                    "final" => $"终局精摆（摆完开战）：{actionLabel}",
+                    "preview" => $"当前场上参考站位（同时建议：{actionLabel}）",
+                    _ => collapsed ? (advice.Action?.Label ?? "推荐站位") : actionLabel
+                };
             }
             else
             {
-                placementLabel = "当前场上推荐站位（展开商店后更新本步决策）";
+                placementLabel = "当前场上参考站位（展开商店后更新本步决策）";
             }
-            PublishAlphaArkPlacement(moves, placementLabel, revision);
+            PublishAlphaArkPlacement(moves, placementLabel, revision, placementPhase);
         }
         else
             ClearAlphaArkPlacement(revision);
@@ -440,7 +689,9 @@ public sealed partial class HostApi
         && a.Preference == b.Preference
         && Nullable.Equals(a.Value, b.Value)
         && (a.Candidates ?? []).SequenceEqual(b.Candidates ?? [])
-        && (a.Moves ?? []).SequenceEqual(b.Moves ?? []);
+        && (a.Moves ?? []).SequenceEqual(b.Moves ?? [])
+        && (a.PlanSteps ?? []).SequenceEqual(b.PlanSteps ?? [])
+        && string.Equals(a.PlacementPhase, b.PlacementPhase, StringComparison.Ordinal);
 
     internal Task UpdateCollapsedAlphaArkPlacementAsync()
     {
@@ -452,6 +703,8 @@ public sealed partial class HostApi
         string modelsDir = "";
         MatchState state = null!;
         ShopContext context = null!;
+        ShopAdvice? lockedAdviceToPublish = null;
+        FinalLockCaptureContext? lockCapture = null;
         int? readyRound = null;
         long revision = 0;
         lock (_fieldGate)
@@ -479,18 +732,15 @@ public sealed partial class HostApi
 
                         if (!finishedSpending && !hasBoardForLayout)
                         {
+                            _alphaArkFinalLock = null;
                             statusReason = "shopClosed";
                             statusPending = PublishAlphaArkStatusLocked(statusReason);
                         }
                         else
                         {
                             // Do NOT call CountShop(state) when the shop is collapsed, or empty slots would overwrite shop counters.
-                            int? boardCount = state.Units.Value?.Count(u => u.Zone.Value == "board");
-                            if (_matchRest.Economy.RemainingDeploy is int realRd && state.Round.Value is int rdRound)
-                                _lastKnownRemainingDeploy = (rdRound, realRd);
-                            int? effectiveRd = _matchRest.Economy.RemainingDeploy
-                                ?? (_lastKnownRemainingDeploy is { } prevRd && prevRd.Round == state.Round.Value ? prevRd.Value : null);
-                            int? cap = boardCount.HasValue && effectiveRd.HasValue ? boardCount.Value + effectiveRd.Value : null;
+                            int? cap = ResolveDeployCapLocked(state, state.Round.Value);
+                            var (roundFielded, roundBenched) = _alphaArkRoundMemory.Snapshot(state.Round.Value);
                             context = new ShopContext(
                                 _shopInitialHp,
                                 null,
@@ -503,52 +753,83 @@ public sealed partial class HostApi
                                 RoundActionsComplete: _roundActionsComplete,
                                 Sells: _shopSells,
                                 FreeRefreshCount: _matchRest.Economy.FreeRefreshCount,
-                                IsPromoOffer: false);
+                                IsPromoOffer: false,
+                                RoundFielded: roundFielded,
+                                RoundBenched: roundBenched);
 
-                            var unitsKey = state.Units.Value is null ? null
-                                : string.Join(";", state.Units.Value
-                                    .Select(u => $"{u.Zone.Value}:{u.Col.Value}:{u.Row.Value}:{u.Operator.Value?.Name.Value}:{u.Elite.Value}:{string.Join(",", (u.Equipment.Value ?? []).Select(e => $"{e.Name.Value}:{e.Elite.Value}"))}")
-                                    .Order(StringComparer.Ordinal));
-                            var covKey = state.Covenants.Value is null ? null
-                                : string.Join(",", state.Covenants.Value
-                                    .Select(c => $"{c.Id.Value}:{(c.Incomplete.Value == true ? 1 : 0)}:{c.Layers.Value ?? 0}")
-                                    .Order(StringComparer.Ordinal));
-                            var bagKey = state.Bag.Value is null ? null
-                                : string.Join(";", state.Bag.Value
-                                    .OrderBy(b => b.Slot.Value ?? -1)
-                                    .Select(b => $"{b.Slot.Value}:{b.Item.Value?.Name.Value}:{b.Elite.Value}:{(b.Occluded.Value == true ? 1 : 0)}"));
-                            var key = JsonSerializer.Serialize(new
+                            var activeLock = TryGetActiveFinalLockLocked(engine, modelsDir, state, context, _alphaArkShopCurrentlyOpen);
+                            if (activeLock is not null)
                             {
-                                collapsed = true,
-                                engine,
-                                modelsDir,
-                                mode = state.ModeId.Value,
-                                round = state.Round.Value,
-                                map = state.MapId.Value,
-                                boss = state.BossId.Value,
-                                band = state.StrategyId.Value,
-                                level = state.Level.Value,
-                                money = state.Money.Value,
-                                hp = state.Hp.Value,
-                                upgrade = state.UpgradeCost.Value,
-                                free = context.FreeRefreshCount,
-                                cap = context.DeployCap,
-                                units = unitsKey,
-                                bag = bagKey,
-                                covenants = covKey,
-                                steps = context.Actions,
-                                buys = context.Buys,
-                                sells = context.Sells,
-                                refreshes = context.Refreshes
-                            }, JsonOptions);
-                            if (_shopAdviceKey != key)
-                            {
-                                bool keepReadyWhileUpdating = _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
                                 readyRound = state.Round.Value;
-                                if (!keepReadyWhileUpdating) cleared = ClearShopAdviceLocked();
-                                _shopAdviceKey = key;
-                                revision = ++_shopRevision;
-                                shouldRun = true;
+                                _shopAdviceKey = null;
+                                var preview = BuildLockedFinalAdvice(_shopRevision, activeLock, state.Units.Value);
+                                if (!SameAdviceContent(_lastShopAdvice, preview))
+                                {
+                                    revision = ++_shopRevision;
+                                    lockedAdviceToPublish = preview with { StateRevision = revision };
+                                }
+                            }
+                            else
+                            {
+                                lockCapture = new FinalLockCaptureContext(
+                                    engine,
+                                    modelsDir,
+                                    state.Round.Value,
+                                    state.MapId.Value,
+                                    finishedSpending,
+                                    IsPromoOffer: false,
+                                    state.Units.Value?.Length ?? 0,
+                                    CapturedWhileShopOpen: false);
+
+                                var unitsKey = state.Units.Value is null ? null
+                                    : string.Join(";", state.Units.Value
+                                        .Select(u => $"{u.Zone.Value}:{u.Col.Value}:{u.Row.Value}:{u.Operator.Value?.Name.Value}:{u.Elite.Value}:{string.Join(",", (u.Equipment.Value ?? []).Select(e => $"{e.Name.Value}:{e.Elite.Value}"))}")
+                                        .Order(StringComparer.Ordinal));
+                                var covKey = state.Covenants.Value is null ? null
+                                    : string.Join(",", state.Covenants.Value
+                                        .Select(c => $"{c.Id.Value}:{(c.Incomplete.Value == true ? 1 : 0)}:{c.Layers.Value ?? 0}")
+                                        .Order(StringComparer.Ordinal));
+                                var bagKey = state.Bag.Value is null ? null
+                                    : string.Join(";", state.Bag.Value
+                                        .OrderBy(b => b.Slot.Value ?? -1)
+                                        .Select(b => $"{b.Slot.Value}:{b.Item.Value?.Name.Value}:{b.Elite.Value}:{(b.Occluded.Value == true ? 1 : 0)}"));
+                                var fieldedKey = string.Join(";", roundFielded.Select(r => $"{r.Name}:{r.Elite}:{r.LastCell?.Zone}:{r.LastCell?.Col}:{r.LastCell?.Row}"));
+                                var benchedKey = string.Join(";", roundBenched.Select(r => $"{r.Name}:{r.Elite}:{r.LastCell?.Zone}:{r.LastCell?.Col}:{r.LastCell?.Row}"));
+                                var key = JsonSerializer.Serialize(new
+                                {
+                                    collapsed = true,
+                                    engine,
+                                    modelsDir,
+                                    mode = state.ModeId.Value,
+                                    round = state.Round.Value,
+                                    map = state.MapId.Value,
+                                    boss = state.BossId.Value,
+                                    band = state.StrategyId.Value,
+                                    level = state.Level.Value,
+                                    money = state.Money.Value,
+                                    hp = state.Hp.Value,
+                                    upgrade = state.UpgradeCost.Value,
+                                    free = context.FreeRefreshCount,
+                                    cap = context.DeployCap,
+                                    units = unitsKey,
+                                    bag = bagKey,
+                                    covenants = covKey,
+                                    fielded = fieldedKey,
+                                    benched = benchedKey,
+                                    steps = context.Actions,
+                                    buys = context.Buys,
+                                    sells = context.Sells,
+                                    refreshes = context.Refreshes
+                                }, JsonOptions);
+                                if (_shopAdviceKey != key)
+                                {
+                                    bool keepReadyWhileUpdating = _lastShopAdvice?.Status == "ready" && _lastReadyRound == state.Round.Value;
+                                    readyRound = state.Round.Value;
+                                    if (!keepReadyWhileUpdating) cleared = ClearShopAdviceLocked();
+                                    _shopAdviceKey = key;
+                                    revision = ++_shopRevision;
+                                    shouldRun = true;
+                                }
                             }
                         }
                     }
@@ -556,6 +837,13 @@ public sealed partial class HostApi
             }
         }
         NotifyAlphaArkStatus(statusPending, statusReason);
+        if (lockedAdviceToPublish is not null)
+        {
+            CompleteShopAdvicePublish(
+                revision, lockedAdviceToPublish, useAlphaArk: true, readySig: null, readyRound,
+                dedupeContent: false, collapsed: true, capture: null, preserveFinalLock: true);
+            return Task.CompletedTask;
+        }
         if (!shouldRun)
         {
             NotifyShopAdviceCleared(cleared);
@@ -587,7 +875,7 @@ public sealed partial class HostApi
                 ASPAssistant.Core.AppLogger.Info("AlphaArk",
                     $"collapsed engine={engine} r={state.Round.Value} money={state.Money.Value} status={advice.Status} action={advice.Action?.Kind ?? "none"} moves={advice.Moves?.Length ?? 0} elapsedMs={clock.ElapsedMilliseconds}");
             }
-            CompleteShopAdvicePublish(revision, advice, useAlphaArk: true, readySig: null, readyRound, dedupeContent: true, collapsed: true);
+            CompleteShopAdvicePublish(revision, advice, useAlphaArk: true, readySig: null, readyRound, dedupeContent: true, collapsed: true, lockCapture);
         });
     }
 

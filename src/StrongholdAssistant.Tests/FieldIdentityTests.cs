@@ -562,4 +562,144 @@ public sealed class FieldIdentityTests
         Assert.Equal("sprite", Assert.Single(t.State!.Units).Source);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DragMultiHopSameTierRearrangementReidentifiesDisplacedUnitAndDoesNotPoisonLearned(bool confirmOrigin)
+    {
+        var origin = new FieldCell("board", 1, 0);
+        var displaced = new FieldCell("board", 3, 0);
+        var bench10 = new FieldCell("bench", 10, 0);
+        var fresh = new FieldCell("board", 5, 0);
+        var heguoPic = Pic(10);
+        var jingjiangPic = Pic(20);
+        var jingjiangBenchPic = Pic(20, bench: true);
+        bool poisonProbe = false;
+
+        string? lastLog = null;
+        var t = new FieldTracker { RecognitionLog = line => lastLog = line };
+        t.ConfigureIdentity([
+            new() { Name = "褐果", Tier = 2 },
+            new() { Name = "镜匠", Tier = 2 },
+            new() { Name = "甲", Tier = 2 }
+        ], (patch, _, names) =>
+        {
+            if (poisonProbe && patch.Image.AsSpan().SequenceEqual(jingjiangBenchPic.Image))
+                return new(names.Select(n => new SpriteCandidate(n, n == "褐果" ? .52 : n == "镜匠" ? .50 : .40)).ToArray(), .02);
+            bool isHeguo = patch.Image.AsSpan().SequenceEqual(heguoPic.Image);
+            return new(names.Select(n => new SpriteCandidate(n,
+                n == (isHeguo ? "褐果" : "镜匠") ? .85 : .40)).ToArray(), .45);
+        }, occlusion: (patch, _) => patch);
+
+        ObserveStable(t, Frame(0, (origin, 2, heguoPic), (displaced, 2, jingjiangPic)));
+        if (confirmOrigin) t.SetOperator(origin, "褐果", Start);
+        t.Observe(Frame(1, (origin, 2, heguoPic), (displaced, 2, jingjiangPic)) with { DragOperator = "褐果" });
+        t.Observe(Frame(2, (origin, 0, null), (displaced, 2, heguoPic), (bench10, 2, jingjiangBenchPic)));
+
+        var units = t.State!.Units;
+        var atDisplaced = units.Single(u => u.Cell == displaced);
+        var atBench = units.Single(u => u.Cell == bench10);
+        Assert.Equal("褐果", atDisplaced.Operator);
+        Assert.Equal("sprite", atDisplaced.Source);
+        Assert.Equal("镜匠", atBench.Operator);
+        Assert.Equal("sprite", atBench.Source);
+        Assert.Equal(1, units.Count(u => u.Operator == "褐果"));
+        Assert.Equal(1, units.Count(u => u.Operator == "镜匠"));
+        Assert.DoesNotContain(t.State.Log, e => e.Kind == "move" && e.Operator == "褐果" && e.From == origin && e.To == bench10);
+        Assert.Contains(t.State.Log, e => e.Kind == "move" && e.Operator == "褐果" && e.From == origin && e.To == displaced);
+        Assert.Contains(t.State.Log, e => e.Kind == "move" && e.Operator == "镜匠" && e.From == displaced && e.To == bench10);
+        Assert.Matches(@"整备\(10\)=镜匠\(识别, \d+\.\d{3}\)", lastLog!);
+
+        // 若 _learned 被误污染为 (褐果, jingjiangBenchPic)，此处褐果个人模板也会得满分并凭更高底分胜出。
+        poisonProbe = true;
+        ObserveStable(t, Frame(3, (displaced, 2, heguoPic), (bench10, 2, jingjiangBenchPic), (fresh, 2, jingjiangBenchPic)));
+        var atFresh = t.State.Units.Single(u => u.Cell == fresh);
+        Assert.Equal("镜匠", atFresh.Operator);
+        Assert.Equal("auto", atFresh.Status);
+    }
+
+    [Fact]
+    public void PairMovesMultiHopSameTierRearrangementReidentifiesDisplacedUnitAndFixesLog()
+    {
+        var origin = new FieldCell("board", 1, 0);
+        var displaced = new FieldCell("board", 3, 0);
+        var bench10 = new FieldCell("bench", 10, 0);
+        var fresh = new FieldCell("board", 5, 0);
+        var heguoPic = Pic(10);
+        var jingjiangPic = Pic(20);
+        var jingjiangBenchPic = Pic(20, bench: true);
+        bool poisonProbe = false;
+
+        string? lastLog = null;
+        var t = new FieldTracker { RecognitionLog = line => lastLog = line };
+        t.ConfigureIdentity([
+            new() { Name = "褐果", Tier = 2 },
+            new() { Name = "镜匠", Tier = 2 },
+            new() { Name = "甲", Tier = 2 }
+        ], (patch, _, names) =>
+        {
+            if (poisonProbe && patch.Image.AsSpan().SequenceEqual(jingjiangBenchPic.Image))
+                return new(names.Select(n => new SpriteCandidate(n, n == "褐果" ? .52 : n == "镜匠" ? .50 : .40)).ToArray(), .02);
+            bool isHeguo = patch.Image.AsSpan().SequenceEqual(heguoPic.Image);
+            return new(names.Select(n => new SpriteCandidate(n,
+                n == (isHeguo ? "褐果" : "镜匠") ? .85 : .40)).ToArray(), .45);
+        }, occlusion: (patch, _) => patch);
+
+        ObserveStable(t, Frame(0, (origin, 2, heguoPic), (displaced, 2, jingjiangPic)));
+        ObserveStable(t, Frame(2, (origin, 0, null), (displaced, 2, heguoPic), (bench10, 2, jingjiangBenchPic)));
+
+        var units = t.State!.Units;
+        var atDisplaced = units.Single(u => u.Cell == displaced);
+        var atBench = units.Single(u => u.Cell == bench10);
+        Assert.Equal("褐果", atDisplaced.Operator);
+        Assert.Equal("sprite", atDisplaced.Source);
+        Assert.Equal("镜匠", atBench.Operator);
+        Assert.Equal("sprite", atBench.Source);
+        Assert.Equal(1, units.Count(u => u.Operator == "褐果"));
+        Assert.Equal(1, units.Count(u => u.Operator == "镜匠"));
+        Assert.DoesNotContain(t.State.Log, e => e.Kind == "move" && e.Operator == "褐果" && e.From == origin && e.To == bench10);
+        Assert.Contains(t.State.Log, e => e.Kind == "move" && e.Operator == "褐果" && e.From == origin && e.To == displaced);
+        Assert.Contains(t.State.Log, e => e.Kind == "move" && e.Operator == "镜匠" && e.From == displaced && e.To == bench10);
+        Assert.Matches(@"整备\(10\)=镜匠\(识别, \d+\.\d{3}\)", lastLog!);
+
+        poisonProbe = true;
+        ObserveStable(t, Frame(3, (displaced, 2, heguoPic), (bench10, 2, jingjiangBenchPic), (fresh, 2, jingjiangBenchPic)));
+        var atFresh = t.State.Units.Single(u => u.Cell == fresh);
+        Assert.Equal("镜匠", atFresh.Operator);
+        Assert.Equal("auto", atFresh.Status);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void NormalSingleMovePreservesDragAndPairMovesWithoutConflict(bool useDrag)
+    {
+        var origin = new FieldCell("board", 1, 0);
+        var bench10 = new FieldCell("bench", 10, 0);
+        int matchCalls = 0;
+        var t = new FieldTracker();
+        t.ConfigureIdentity([
+            new() { Name = "褐果", Tier = 2 },
+            new() { Name = "镜匠", Tier = 2 },
+            new() { Name = "甲", Tier = 2 }
+        ], (_, _, names) =>
+        {
+            matchCalls++;
+            return new(names.Select(n => new SpriteCandidate(n, n == "褐果" ? .85 : .40)).ToArray(), .45);
+        }, occlusion: (patch, _) => patch);
+
+        ObserveStable(t, Frame(0, (origin, 2, Pic(10))));
+        int callsBeforeMove = matchCalls;
+        if (useDrag)
+            t.Observe(Frame(1, (origin, 2, Pic(10))) with { DragOperator = "褐果" });
+        ObserveStable(t, Frame(2, (origin, 0, null), (bench10, 2, Pic(20, bench: true))));
+
+        var unit = Assert.Single(t.State!.Units);
+        Assert.Equal(bench10, unit.Cell);
+        Assert.Equal("褐果", unit.Operator);
+        Assert.Equal(useDrag ? "drag" : "sprite", unit.Source);
+        Assert.Equal(callsBeforeMove, matchCalls);
+        Assert.Contains(t.State.Log, e => e.Kind == "move" && e.Operator == "褐果" && e.From == origin && e.To == bench10);
+    }
+
 }

@@ -51,6 +51,82 @@ internal sealed partial class AlphaArkShopPolicy
         return Math.Clamp(physicalSlotCount, 1, ShopSlots);
     }
 
+    private readonly record struct BuiltZoneUnit(int Uid, string Name, bool? Elite, FieldCell Cell);
+
+    private static JsonArray MatchMoveRecordsToUids(
+        IReadOnlyList<AlphaArkUnitMoveRecord>? records,
+        List<BuiltZoneUnit> zoneUnits)
+    {
+        var result = new JsonArray();
+        if (records is null || records.Count == 0 || zoneUnits.Count == 0)
+            return result;
+
+        var recordMatched = new bool[records.Count];
+        var matchedUids = new HashSet<int>();
+
+        // Pass 1: exact LastCell + Name so moved copies never steal a stationary unit's mask.
+        for (int i = 0; i < records.Count; i++)
+        {
+            if (records[i].LastCell is not { } cell)
+                continue;
+            string name = records[i].Name;
+            foreach (var unit in zoneUnits)
+            {
+                if (!matchedUids.Contains(unit.Uid)
+                    && unit.Cell == cell
+                    && string.Equals(unit.Name, name, StringComparison.Ordinal))
+                {
+                    matchedUids.Add(unit.Uid);
+                    recordMatched[i] = true;
+                    result.Add(unit.Uid);
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: exact (Name, Elite).
+        for (int i = 0; i < records.Count; i++)
+        {
+            if (recordMatched[i])
+                continue;
+            string name = records[i].Name;
+            bool? elite = records[i].Elite;
+            foreach (var unit in zoneUnits)
+            {
+                if (!matchedUids.Contains(unit.Uid)
+                    && string.Equals(unit.Name, name, StringComparison.Ordinal)
+                    && unit.Elite == elite)
+                {
+                    matchedUids.Add(unit.Uid);
+                    recordMatched[i] = true;
+                    result.Add(unit.Uid);
+                    break;
+                }
+            }
+        }
+
+        // Pass 3: Name when the recorded transition's Elite was unknown.
+        for (int i = 0; i < records.Count; i++)
+        {
+            if (recordMatched[i] || records[i].Elite is not null)
+                continue;
+            string name = records[i].Name;
+            foreach (var unit in zoneUnits)
+            {
+                if (!matchedUids.Contains(unit.Uid)
+                    && string.Equals(unit.Name, name, StringComparison.Ordinal))
+                {
+                    matchedUids.Add(unit.Uid);
+                    recordMatched[i] = true;
+                    result.Add(unit.Uid);
+                    break;
+                }
+            }
+        }
+
+        return result;
+    }
+
     private static bool IsEmptyOrBoughtCard(MatchCard card) =>
         card.Bought.Value == true
         || (card.Bought.Value is null && card.Card.Value is null && card.Kind.Value is null);
@@ -157,8 +233,11 @@ internal sealed partial class AlphaArkShopPolicy
         var unknownBenchSeen = new HashSet<int>();
         var uidToName = new Dictionary<int, string>();
         var uidToCell = new Dictionary<int, FieldCell>();
+        var boardUnits = new List<BuiltZoneUnit>();
+        var benchUnits = new List<BuiltZoneUnit>();
         var occupiedBenchCols = new HashSet<int>();
         int boardCount = 0;
+        int unknownBoardCount = 0;
 
         foreach (var unit in state.Units.Value)
         {
@@ -169,6 +248,7 @@ internal sealed partial class AlphaArkShopPolicy
                     || unit.Row.Value is not int row || row is < 0 or > MaxBoardRow
                     || unit.Operator.Value?.Name.Value is not string opName)
                 {
+                    unknownBoardCount++;
                     NoteMissing("unitIdentity");
                     continue;
                 }
@@ -196,9 +276,11 @@ internal sealed partial class AlphaArkShopPolicy
                 else
                     NoteMissing("unitDir");
 
+                var cell = new FieldCell("board", col, row);
                 board.Add(obj);
                 uidToName[uid] = opName;
-                uidToCell[uid] = new("board", col, row);
+                uidToCell[uid] = cell;
+                boardUnits.Add(new(uid, opName, unit.Elite.Value, cell));
                 boardCount++;
             }
             else if (zone == "bench")
@@ -239,11 +321,18 @@ internal sealed partial class AlphaArkShopPolicy
                 else
                     NoteMissing("unitElite");
 
+                var cell = new FieldCell("bench", col, 0);
                 bench.Add(obj);
                 uidToName[uid] = opName;
-                uidToCell[uid] = new("bench", col, 0);
+                uidToCell[uid] = cell;
+                benchUnits.Add(new(uid, opName, unit.Elite.Value, cell));
             }
         }
+
+        // Upstream alphaark_cpu.rs has no unknown_board channel; skipping an unidentified board unit
+        // fabricates an empty deploy slot and corrupts deploy_count/bonds/score_lineup.
+        if (unknownBoardCount > 0)
+            return Fail("unitIdentity");
 
         int? cap = context.DeployCap is int realCap
             ? Math.Clamp(Math.Max(board.Count, realCap), 1, MaxDeployCap)
@@ -401,8 +490,8 @@ internal sealed partial class AlphaArkShopPolicy
             ["buys"] = context.Buys,
             ["sells"] = context.Sells,
             ["refreshes"] = context.Refreshes,
-            ["fielded"] = new JsonArray(),
-            ["benched"] = new JsonArray(),
+            ["fielded"] = MatchMoveRecordsToUids(context.RoundFielded, boardUnits),
+            ["benched"] = MatchMoveRecordsToUids(context.RoundBenched, benchUnits),
             ["linked"] = new JsonArray(),
             ["links"] = new JsonArray(),
             ["promo"] = promoWidth.HasValue,

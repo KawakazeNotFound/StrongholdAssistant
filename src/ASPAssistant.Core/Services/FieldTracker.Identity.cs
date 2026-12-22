@@ -149,6 +149,7 @@ public sealed partial class FieldTracker
 
         var ordered = o.Sprites.OrderByDescending(p => _occlusion is null ? 0 : p.Value.Geometry?.BadgeFootY ?? 0).ToArray();
         var personalScores = new Dictionary<(byte[], byte[]), double>();
+        var deferredMoveInferred = new List<(FieldCell Cell, FieldUnit Unit, FieldSpritePatch Patch, bool Direct)>();
         int rowEnd = 0;
         foreach (var (cell, rawPatch) in ordered)
         {
@@ -166,7 +167,12 @@ public sealed partial class FieldTracker
             // 强制识别只保留直接证据的确定身份，其余重新使用冻结模板比较。
             bool reidentify = force && !(unit.Status == "sure" && unit.Source is "drag" or "manual");
             _pictures[cell] = patch;
-            if (!reidentify && _moved.Contains(cell)) { SetIdentity(cell, unit, patch, force: force); continue; }
+            if (!reidentify && _moved.Contains(cell))
+            {
+                // 延迟到视觉比对完成后再写回与学习，避免多跳同阶换位污染 _learned。
+                deferredMoveInferred.Add((cell, unit, patch, false));
+                continue;
+            }
             bool arrival = old is null;
             if (arrival && cell.Zone != "bench") _gainSources[cell] = o.GainSource ?? "manual";
             // 2. 本次拖动面板已确定身份。
@@ -174,8 +180,7 @@ public sealed partial class FieldTracker
                 && (old?.Operator != unit.Operator || old.Source != unit.Source || arrival);
             if (!reidentify && direct)
             {
-                SetIdentity(cell, unit, patch, force: force);
-                AddRoster(unit.Operator!, "manual", o.At);
+                deferredMoveInferred.Add((cell, unit, patch, true));
                 continue;
             }
             // 两次空扫描或三秒内回到原格，连待确认候选也原样保留。
@@ -183,30 +188,9 @@ public sealed partial class FieldTracker
             { SetIdentity(cell, old, patch, force: force); continue; }
             if (unit.Status == "sure" && unit.Source is "drag" or "manual")
             { SetIdentity(cell, unit, patch, force: force); continue; }
-            var names = MatchCandidates()
-                .Distinct().Where(n => HasTier(n, unit.Tier)).ToArray();
-            var prototype = _unknownPrototype?.Invoke(patch, unit.Tier, names) ?? [];
-            if (prototype.Length > 0)
-            {
-                SetIdentity(cell, unit with { Operator = prototype[0].Name, Source = "sprite", Status = "pending",
-                    Candidates = prototype.Select(p => new FieldCandidate(p.Name, p.Score)).ToArray() }, patch, force: force);
-                continue;
-            }
-            var ranked = Rank(patch, unit.Tier, reidentify, names, CurrentName(unit), personalScores, out var evidence);
-            if (reidentify && unit.Operator is not null)
-                ranked = ranked.OrderByDescending(c => c.Score + (c.Name == unit.Operator ? .01 : 0)).ToArray();
-            var candidates = ranked.Take(3).Select(c => new FieldCandidate(c.Name, c.Score)).ToArray();
-            // Rank 已逐名字取个人模板与冻结模板的高分，个人模板领先也用同一条分差判断。
-            // 仅比模板时用模板门槛。模型也明确支持首名时，可用相同分差自动填入（346）。
-            double gap = evidence.Logits is null || ranked.Length > 1
-                && _spriteModel!.StronglySupports(evidence.Logits, evidence.Templates, ranked[0].Name)
-                ? SpriteMatcher.AutoFillGap : IdentityAutoFillGap;
-            string status = candidates.Length == 0 ? "unknown" : evidence.Confirmed || ranked.Length > 1
-                && ranked[0].Score - ranked[1].Score >= gap ? "auto" : "pending";
-            SetIdentity(cell, unit with { Operator = candidates.FirstOrDefault()?.Operator,
-                Source = candidates.Length == 0 ? null : "sprite", Status = status, Candidates = candidates,
-                Elite = unit.Operator == candidates.FirstOrDefault()?.Operator ? unit.Elite : null }, patch, force: force);
+            RankCell(cell, unit, patch, reidentify, personalScores, force);
         }
+        ResolveDeferredMoveInferred(o, before, deferredMoveInferred, personalScores, force);
         _preparedRanks.Clear();
         foreach (var u in gone)
         {
@@ -214,6 +198,88 @@ public sealed partial class FieldTracker
                 || merged.Contains(u.Cell);
             if (!consumed) _missing[u.Cell] = (u, _pictures.GetValueOrDefault(u.Cell), o.At, 1);
             _pictures.Remove(u.Cell); _gainSources.Remove(u.Cell);
+        }
+    }
+
+    private void RankCell(FieldCell cell, FieldUnit unit, FieldSpritePatch patch, bool reidentify,
+        Dictionary<(byte[], byte[]), double> personalScores, bool force)
+    {
+        var names = MatchCandidates()
+            .Distinct().Where(n => HasTier(n, unit.Tier)).ToArray();
+        var prototype = _unknownPrototype?.Invoke(patch, unit.Tier, names) ?? [];
+        if (prototype.Length > 0)
+        {
+            SetIdentity(cell, unit with { Operator = prototype[0].Name, Source = "sprite", Status = "pending",
+                Candidates = prototype.Select(p => new FieldCandidate(p.Name, p.Score)).ToArray() }, patch, force: force);
+            return;
+        }
+        var ranked = Rank(patch, unit.Tier, reidentify, names, CurrentName(unit), personalScores, out var evidence);
+        if (reidentify && unit.Operator is not null)
+            ranked = ranked.OrderByDescending(c => c.Score + (c.Name == unit.Operator ? .01 : 0)).ToArray();
+        var candidates = ranked.Take(3).Select(c => new FieldCandidate(c.Name, c.Score)).ToArray();
+        // Rank 已逐名字取个人模板与冻结模板的高分，个人模板领先也用同一条分差判断。
+        // 仅比模板时用模板门槛。模型也明确支持首名时，可用相同分差自动填入（346）。
+        double gap = evidence.Logits is null || ranked.Length > 1
+            && _spriteModel!.StronglySupports(evidence.Logits, evidence.Templates, ranked[0].Name)
+            ? SpriteMatcher.AutoFillGap : IdentityAutoFillGap;
+        string status = candidates.Length == 0 ? "unknown" : evidence.Confirmed || ranked.Length > 1
+            && ranked[0].Score - ranked[1].Score >= gap ? "auto" : "pending";
+        SetIdentity(cell, unit with { Operator = candidates.FirstOrDefault()?.Operator,
+            Source = candidates.Length == 0 ? null : "sprite", Status = status, Candidates = candidates,
+            Elite = unit.Operator == candidates.FirstOrDefault()?.Operator ? unit.Elite : null }, patch, force: force);
+    }
+
+    private void ResolveDeferredMoveInferred(FieldObservation o, Dictionary<FieldCell, FieldUnit> before,
+        List<(FieldCell Cell, FieldUnit Unit, FieldSpritePatch Patch, bool Direct)> deferredMoveInferred,
+        Dictionary<(byte[], byte[]), double> personalScores, bool force)
+    {
+        if (deferredMoveInferred.Count == 0) return;
+        var deferredCells = deferredMoveInferred.Select(e => e.Cell).ToHashSet();
+        var beforeCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var prev in before.Values)
+            if (prev.Operator is { } name)
+                beforeCounts[name] = beforeCounts.GetValueOrDefault(name) + 1;
+        string at = o.At.ToString("O");
+        foreach (var entry in deferredMoveInferred)
+        {
+            if (entry.Unit.Operator is string inferredName)
+            {
+                int currCount = _units.Values.Count(u => u.Operator == inferredName);
+                int beforeCount = beforeCounts.GetValueOrDefault(inferredName);
+                FieldCell? newlyMatchedOther = currCount > beforeCount
+                    ? o.Sprites!.Keys.FirstOrDefault(otherCell =>
+                        otherCell != entry.Cell
+                        && !deferredCells.Contains(otherCell)
+                        && _units.TryGetValue(otherCell, out var otherUnit)
+                        && otherUnit.Operator == inferredName
+                        && otherUnit.Source == "sprite"
+                        && otherUnit.Status is "auto" or "sure"
+                        && before.GetValueOrDefault(otherCell)?.Operator != inferredName)
+                    : null;
+                if (newlyMatchedOther is { } flippedCell)
+                {
+                    // 另一非延迟格已视觉确认为同名干员且数量多于此前，说明多跳换位把推测身份贴错格。
+                    var cleared = entry.Unit with { Operator = null, Source = null, Status = "unknown", Candidates = [], Elite = null };
+                    RankCell(entry.Cell, cleared, entry.Patch, reidentify: false, personalScores, force);
+                    _moved.Remove(entry.Cell);
+                    int bogusIdx = _log.FindIndex(e => e.At == at && e.Kind == "move" && e.Operator == inferredName && e.To == entry.Cell);
+                    if (bogusIdx >= 0)
+                    {
+                        var origFrom = _log[bogusIdx].From;
+                        _log.RemoveAt(bogusIdx);
+                        var reidentifiedOp = _units.GetValueOrDefault(entry.Cell)?.Operator;
+                        if (origFrom is { } from && reidentifiedOp is not null && reidentifiedOp != inferredName
+                            && before.TryGetValue(flippedCell, out var displaced) && displaced.Operator == reidentifiedOp)
+                        {
+                            Add(o.At, "move", inferredName, from, flippedCell);
+                            Add(o.At, "move", reidentifiedOp, flippedCell, entry.Cell);
+                        }
+                    }
+                    continue;
+                }
+            }
+            SetIdentity(entry.Cell, entry.Unit, entry.Patch, force: force);
+            if (entry.Direct) AddRoster(entry.Unit.Operator!, "manual", o.At);
         }
     }
 

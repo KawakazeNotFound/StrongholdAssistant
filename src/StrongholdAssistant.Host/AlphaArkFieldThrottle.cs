@@ -31,6 +31,12 @@ internal sealed class AlphaArkFieldThrottle
             Volatile.Read(ref _lastScanTicks),
             nowTicks);
 
+    public bool IsDeployChanged(int? remainingDeploy) =>
+        remainingDeploy.HasValue
+        && Volatile.Read(ref _lastRemainingDeploy) is int last
+        && last != int.MinValue
+        && remainingDeploy.Value != last;
+
     public void RecordScan(string shopKey, int? remainingDeploy, long nowTicks)
     {
         if (shopKey != "collapsed")

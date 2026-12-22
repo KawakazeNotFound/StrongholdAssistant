@@ -191,9 +191,20 @@ public sealed partial class HostApi
         lock (_fieldGate) { enabled = Settings.ShopAdvice; last = _lastShopAdvice; }
         int? adviceSlot = enabled && last is { Status: "ready", Action: { Kind: "buy" or "offer", ShopSlot: int slot } }
             ? slot : null;
+        string? adviceTag = adviceSlot.HasValue ? last?.Action?.Intent switch
+        {
+            "field" => "上场",
+            "mergeField" => "合精上场",
+            "merge" => "合精锐",
+            "hold" => "存下",
+            "sell" => "卖出",
+            "equip" => "装备",
+            _ => null
+        } : null;
         foreach (var item in items)
         {
             item.IsAdvice = adviceSlot.HasValue && item.SlotIndex == adviceSlot.Value;
+            item.AdviceTag = item.IsAdvice ? adviceTag : null;
             item.IsTracked = names.Contains(item.Name);
             item.IsKey = item.IsTracked && (_trackingStage?.Members.Any(m =>
                 (m.Name == item.Name && m.Key == true)

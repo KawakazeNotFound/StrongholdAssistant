@@ -11,19 +11,20 @@ public sealed partial class HostApi
     private string? _placementSignature;
     private int _placementGeneration;
     private PlacementResult? _placement;
+    private string? _alphaArkPlacementPhase;
     private Task _placementWork = Task.CompletedTask;
     private bool _publishingManualField;
     public PlacementResult? Placement { get { lock (_placementGate) return _placement; } }
     public event Action<OverlayPlacementPlan?>? PlacementOverlayChanged;
 
-    public static OverlayPlacementPlan? ToOverlayPlacement(PlacementResult? result) => result is null ? null
+    public static OverlayPlacementPlan? ToOverlayPlacement(PlacementResult? result, string? phase = null) => result is null ? null
         : new(result.BasedOn, result.Moves.Select(move =>
-            new OverlayPlacementMove(move.Operator, move.From, move.To, move.Facing)).ToArray());
+            new OverlayPlacementMove(move.Operator, move.From, move.To, move.Facing)).ToArray(), phase);
 
-    private void NotifyPlacement(PlacementResult? result)
+    private void NotifyPlacement(PlacementResult? result, string? phase = null)
     {
         Changed?.Invoke("placement", result!);
-        PlacementOverlayChanged?.Invoke(ToOverlayPlacement(result));
+        PlacementOverlayChanged?.Invoke(ToOverlayPlacement(result, phase));
     }
 
     private async Task InitializePlacementAsync(string directory)
@@ -44,6 +45,7 @@ public sealed partial class HostApi
             _placementGeneration++;
             _placementSignature = "";
             _placement = null;
+            _alphaArkPlacementPhase = null;
         }
         NotifyPlacement(null);
     }
@@ -144,16 +146,19 @@ public sealed partial class HostApi
             dispatcher.BeginInvoke(() => PublishPlacement(result, generation, published));
             return;
         }
+        string? phase;
         lock (_placementGate)
         {
             if (generation != _placementGeneration) return;
             _placement = result;
+            if (result?.Goal != "alphaark") _alphaArkPlacementPhase = null;
+            phase = result?.Goal == "alphaark" ? _alphaArkPlacementPhase : null;
         }
-        NotifyPlacement(result);
+        NotifyPlacement(result, phase);
         published?.Invoke();
     }
 
-    internal void PublishAlphaArkPlacement(PlacementMove[] moves, string label, long? adviceRevision = null)
+    internal void PublishAlphaArkPlacement(PlacementMove[] moves, string label, long? adviceRevision = null, string? placementPhase = null)
     {
         if (moves.Length == 0) return;
         PlacementResult result;
@@ -168,12 +173,16 @@ public sealed partial class HostApi
                 "alphaark", moves, 0, [], null, null, [note]);
             lock (_placementGate)
             {
-                if (_placement is { Goal: "alphaark" } cur && cur.Moves.SequenceEqual(moves) && cur.Assumptions.SequenceEqual([note]))
+                if (_placement is { Goal: "alphaark" } cur
+                    && cur.Moves.SequenceEqual(moves)
+                    && cur.Assumptions.SequenceEqual([note])
+                    && string.Equals(_alphaArkPlacementPhase, placementPhase, StringComparison.Ordinal))
                     return;
                 _placementStop?.Cancel();
                 generation = ++_placementGeneration;
                 _placementSignature = null;
                 _placement = result;
+                _alphaArkPlacementPhase = placementPhase;
             }
         }
         PublishPlacement(result, generation);
@@ -193,6 +202,7 @@ public sealed partial class HostApi
                 generation = ++_placementGeneration;
                 _placementSignature = null;
                 _placement = null;
+                _alphaArkPlacementPhase = null;
             }
         }
         // Route through PublishPlacement so non-UI callers holding _fieldGate dispatch asynchronously via BeginInvoke.

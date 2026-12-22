@@ -23,6 +23,8 @@ public class ShopItem
     public bool IsSecondary { get; set; }
     /// <summary>AlphaArk / 商店建议推荐购买的卡位，最高优先级高亮。</summary>
     public bool IsAdvice { get; set; }
+    /// <summary>AlphaArk 购买意图短标签（如「上场」「存下」「合精锐」「卖出」「装备」），空表示通用「AI 建议」。</summary>
+    public string? AdviceTag { get; set; }
     /// <summary>Detected name bounds, normalized to the full captured client image.</summary>
     public (double X, double Y, double Width, double Height) OcrRegion { get; set; }
 }

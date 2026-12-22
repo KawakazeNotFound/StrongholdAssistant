@@ -54,6 +54,84 @@ internal sealed partial class AlphaArkShopPolicy
             ? iEl.GetInt32()
             : -1;
 
+    internal static (string Kind, int? PhysicalSlot, string? TargetName, string Label) DescribeAction(
+        JsonElement item,
+        IReadOnlyDictionary<int, int> alphaIdxToPhysicalSlot,
+        IReadOnlyDictionary<int, string> shopIdxToCardName,
+        IReadOnlyDictionary<int, string> uidToOperatorName,
+        IReadOnlyDictionary<int, string> uidToBagName)
+    {
+        string rawKind = GetActionKind(item);
+        switch (rawKind)
+        {
+            case "buy":
+            {
+                int alphaIdx = GetActionIdx(item);
+                int? physicalSlot = alphaIdxToPhysicalSlot.TryGetValue(alphaIdx, out int ps) ? ps : null;
+                string? cardName = shopIdxToCardName.GetValueOrDefault(alphaIdx);
+                string label = physicalSlot.HasValue
+                    ? $"买第 {physicalSlot.Value + 1} 格{(cardName is not null ? " " + cardName : "")}"
+                    : $"买{(cardName is not null ? " " + cardName : "商店卡")}";
+                return ("buy", physicalSlot, cardName, label);
+            }
+            case "refresh":
+                return ("refresh", null, null, "刷新商店");
+            case "level":
+                return ("upgrade", null, null, "升级调度中心");
+            case "freeze":
+                return ("freeze", null, null, "冻结商店");
+            case "sell":
+            {
+                int uid = GetActionUid(item);
+                string? opName = uidToOperatorName.GetValueOrDefault(uid);
+                return ("sell", null, opName, opName is not null ? $"卖出 {opName}" : "卖出干员");
+            }
+            case "field":
+            {
+                int uid = GetActionUid(item);
+                string? opName = uidToOperatorName.GetValueOrDefault(uid);
+                return ("field", null, opName, opName is not null ? $"上场 {opName}" : "上场干员");
+            }
+            case "bench":
+            {
+                int uid = GetActionUid(item);
+                string? opName = uidToOperatorName.GetValueOrDefault(uid);
+                return ("bench", null, opName, opName is not null ? $"下场 {opName}" : "下场干员");
+            }
+            case "end":
+                return ("end", null, null, "结束回合");
+            case "equip":
+            {
+                int itemUid = item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1;
+                int targetUid = item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1;
+                string? itemName = uidToBagName.GetValueOrDefault(itemUid);
+                string? opName = uidToOperatorName.GetValueOrDefault(targetUid);
+                string label = (itemName, opName) switch
+                {
+                    (not null, not null) => $"装备 {itemName} → {opName}",
+                    (not null, null) => $"装备 {itemName}",
+                    (null, not null) => $"给 {opName} 装备道具",
+                    _ => "装备道具"
+                };
+                return ("equip", null, opName, label);
+            }
+            case "link":
+                return ("link", null, null, "建立连携");
+            case "offer":
+            {
+                int alphaIdx = GetActionIdx(item);
+                int? physicalSlot = alphaIdxToPhysicalSlot.TryGetValue(alphaIdx, out int ps) ? ps : null;
+                string? cardName = shopIdxToCardName.GetValueOrDefault(alphaIdx);
+                string label = physicalSlot.HasValue
+                    ? $"免费选第 {physicalSlot.Value + 1} 格{(cardName is not null ? " " + cardName : "")}"
+                    : $"免费选择{(cardName is not null ? " " + cardName : "奖励")}";
+                return ("offer", physicalSlot, cardName, label);
+            }
+            default:
+                return (rawKind, null, null, rawKind);
+        }
+    }
+
     internal static (ShopAction Action, PlacementMove[]? Moves) MapAction(
         JsonElement item,
         AlphaArkRankBuildResult built,
@@ -63,39 +141,26 @@ internal sealed partial class AlphaArkShopPolicy
         AlphaArkLayoutCache? layoutCache = null,
         string variant = "")
     {
-        string rawKind = GetActionKind(item);
-        switch (rawKind)
+        var (kind, physicalSlot, targetName, label) = DescribeAction(
+            item,
+            built.AlphaIdxToPhysicalSlot,
+            built.ShopIdxToCardName,
+            built.UidToOperatorName,
+            built.UidToBagName);
+
+        switch (kind)
         {
             case "buy":
+            case "offer":
             {
-                int alphaIdx = GetActionIdx(item);
-                int? physicalSlot = built.AlphaIdxToPhysicalSlot.TryGetValue(alphaIdx, out int ps) ? ps : null;
-                string? cardName = built.ShopIdxToCardName.GetValueOrDefault(alphaIdx);
-                string? targetId = cardName is not null && operatorNameToCharId is not null && operatorNameToCharId.TryGetValue(cardName, out var charId)
+                string? targetId = targetName is not null && operatorNameToCharId is not null && operatorNameToCharId.TryGetValue(targetName, out var charId)
                     ? charId
-                    : cardName;
-                string label = physicalSlot.HasValue
-                    ? $"买第 {physicalSlot.Value + 1} 格{(cardName is not null ? " " + cardName : "")}"
-                    : $"买{(cardName is not null ? " " + cardName : "商店卡")}";
-                return (new("buy", physicalSlot, targetId, label), null);
-            }
-            case "refresh":
-                return (new("refresh", null, null, "刷新商店"), null);
-            case "level":
-                return (new("upgrade", null, null, "升级调度中心"), null);
-            case "freeze":
-                return (new("freeze", null, null, "冻结商店"), null);
-            case "sell":
-            {
-                int uid = GetActionUid(item);
-                string? opName = built.UidToOperatorName.GetValueOrDefault(uid);
-                return (new("sell", null, opName, opName is not null ? $"卖出 {opName}" : "卖出干员"), null);
+                    : targetName;
+                return (new(kind, physicalSlot, targetId, label), null);
             }
             case "field":
             {
                 int uid = GetActionUid(item);
-                string? opName = built.UidToOperatorName.GetValueOrDefault(uid);
-                string label = opName is not null ? $"上场 {opName}" : "上场干员";
                 PlacementMove[]? moves = null;
                 if (enrichLayout && built.Map.Length > 0 && uid >= 0)
                 {
@@ -107,20 +172,19 @@ internal sealed partial class AlphaArkShopPolicy
                         moves = [target, .. layoutMoves.Where(m => m != target)];
                     }
                 }
-                return (new("field", null, opName, label), moves);
+                return (new("field", null, targetName, label), moves);
             }
             case "bench":
             {
                 int uid = GetActionUid(item);
-                string? opName = built.UidToOperatorName.GetValueOrDefault(uid);
                 PlacementMove[]? moves = null;
-                if (enrichLayout && opName is not null && built.UidToCell.TryGetValue(uid, out var fromCell))
+                if (enrichLayout && targetName is not null && built.UidToCell.TryGetValue(uid, out var fromCell))
                 {
                     int freeCol = Enumerable.Range(1, BenchSlots).FirstOrDefault(c => !built.OccupiedBenchCols.Contains(c));
                     if (freeCol > 0)
-                        moves = [new PlacementMove(opName, fromCell, new("bench", freeCol, 0), null)];
+                        moves = [new PlacementMove(targetName, fromCell, new("bench", freeCol, 0), null)];
                 }
-                return (new("bench", null, opName, opName is not null ? $"下场 {opName}" : "下场干员"), moves);
+                return (new("bench", null, targetName, label), moves);
             }
             case "end":
             {
@@ -131,40 +195,10 @@ internal sealed partial class AlphaArkShopPolicy
                     if (layoutMoves is { Length: > 0 })
                         moves = layoutMoves;
                 }
-                return (new("end", null, null, "结束回合"), moves);
-            }
-            case "equip":
-            {
-                int itemUid = item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1;
-                int targetUid = item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1;
-                string? itemName = built.UidToBagName.GetValueOrDefault(itemUid);
-                string? opName = built.UidToOperatorName.GetValueOrDefault(targetUid);
-                string label = (itemName, opName) switch
-                {
-                    (not null, not null) => $"装备 {itemName} → {opName}",
-                    (not null, null) => $"装备 {itemName}",
-                    (null, not null) => $"给 {opName} 装备道具",
-                    _ => "装备道具"
-                };
-                return (new("equip", null, opName, label), null);
-            }
-            case "link":
-                return (new("link", null, null, "建立连携"), null);
-            case "offer":
-            {
-                int alphaIdx = GetActionIdx(item);
-                int? physicalSlot = built.AlphaIdxToPhysicalSlot.TryGetValue(alphaIdx, out int ps) ? ps : null;
-                string? cardName = built.ShopIdxToCardName.GetValueOrDefault(alphaIdx);
-                string? targetId = cardName is not null && operatorNameToCharId is not null && operatorNameToCharId.TryGetValue(cardName, out var charId)
-                    ? charId
-                    : cardName;
-                string label = physicalSlot.HasValue
-                    ? $"免费选第 {physicalSlot.Value + 1} 格{(cardName is not null ? " " + cardName : "")}"
-                    : $"免费选择{(cardName is not null ? " " + cardName : "奖励")}";
-                return (new("offer", physicalSlot, targetId, label), null);
+                return (new("end", null, null, label), moves);
             }
             default:
-                return (new(rawKind, null, null, rawKind), null);
+                return (new(kind, physicalSlot, targetName, label), null);
         }
     }
 }

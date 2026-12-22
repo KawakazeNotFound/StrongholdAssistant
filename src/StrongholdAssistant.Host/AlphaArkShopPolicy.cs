@@ -93,7 +93,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         if (built.Request is null)
             return new(revision, variant, "unavailable", built.MissingInputs.ToArray(), null, null);
 
-        return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: null, _layoutCache, isStale);
+        return EvaluateRankAdvice(revision, variant, process, metadata, built, operatorNameToCharId, endLayoutLabel: null, _layoutCache, isStale);
     }
 
     public ShopAdvice PredictCollapsedPlacement(
@@ -116,9 +116,16 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             var built = BuildSeatRequest("rank", explicitRound: null, requireEconomy: true, includeShop: false,
                 state, context, catalog, metadata, covenantIdToName);
             if (built.Request is null)
-                return new(revision, variant, "unavailable", built.MissingInputs.Append("shopClosed").Distinct(StringComparer.Ordinal).ToArray(), null, null);
+            {
+                // Only report shopClosed when shop level itself is unreadable; a 0-gold sold-out shop
+                // missing units/economy should report its real missing inputs without fabricating shopClosed.
+                string[] missing = state.Level.Value is null
+                    ? built.MissingInputs.Append("shopClosed").Distinct(StringComparer.Ordinal).ToArray()
+                    : built.MissingInputs.ToArray();
+                return new(revision, variant, "unavailable", missing, null, null);
+            }
 
-            return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: "结束回合（已标出最终站位）", _layoutCache, isStale);
+            return EvaluateRankAdvice(revision, variant, process, metadata, built, operatorNameToCharId, endLayoutLabel: "结束回合（已标出最终站位）", _layoutCache, isStale);
         }
 
         if (isStale?.Invoke() == true)
@@ -142,6 +149,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         long revision,
         string variant,
         AlphaArkProcess process,
+        AlphaArkModelMetadata metadata,
         AlphaArkRankBuildResult built,
         IReadOnlyDictionary<string, string>? operatorNameToCharId,
         string? endLayoutLabel,
@@ -174,11 +182,14 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         string topKind = GetActionKind(ranked[0]);
         ShopAction topAction;
         PlacementMove[]? topMoves = null;
+        ShopAdviceStep[]? planSteps = null;
+        string? placementPhase = null;
         if (topKind is "field" or "bench")
         {
-            var folded = FoldPlacementPlan(ranked[0], built, req => process.Call(req), layoutCache: layoutCache, variant: variant, isStale: isStale);
+            var (folded, stopAction) = FoldPlacementPlanWithStop(ranked[0], built, req => process.Call(req), layoutCache: layoutCache, variant: variant, isStale: isStale);
             if (folded.StopKind == "stale")
                 return new(revision, variant, "unavailable", ["stale"], null, null);
+            placementPhase = folded.StopKind == "end" ? "final" : "midshop";
             if (folded.FoldedSteps >= 1 && folded.Label is not null)
             {
                 var (baseAction, _) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: false, layoutCache: layoutCache, variant: variant);
@@ -189,12 +200,29 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             {
                 (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true, layoutCache: layoutCache, variant: variant);
             }
+            planSteps = BuildStopPlanSteps(stopAction, folded.StopKind, built);
         }
         else
         {
             (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true, layoutCache: layoutCache, variant: variant);
-            if (topKind == "end" && endLayoutLabel is not null && topMoves is { Length: > 0 })
-                topAction = topAction with { Label = endLayoutLabel };
+            if (topKind == "end")
+            {
+                placementPhase = "final";
+                if (endLayoutLabel is not null && topMoves is { Length: > 0 })
+                    topAction = topAction with { Label = endLayoutLabel };
+            }
+            else if (topKind is "buy" or "offer")
+            {
+                var (intent, intentDetail, buyPlanSteps) = EnrichBuyIntentAndPlan(
+                    ranked[0], topKind, built, req => process.Call(req), isStale: isStale);
+                if (intent is not null || intentDetail is not null)
+                    topAction = topAction with { Intent = intent, IntentDetail = intentDetail };
+                planSteps = buyPlanSteps;
+            }
+            else if (topKind == "sell")
+            {
+                planSteps = EnrichSellPlan(ranked[0], built, metadata, req => process.Call(req), isStale: isStale);
+            }
         }
 
         if (isStale?.Invoke() == true)
@@ -220,7 +248,9 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             new(Share(ranked[0]), logitGap, ranked.Length),
             value,
             candidates,
-            topMoves);
+            topMoves,
+            planSteps,
+            placementPhase);
     }
 
     public AdaptAdvice PredictCards(

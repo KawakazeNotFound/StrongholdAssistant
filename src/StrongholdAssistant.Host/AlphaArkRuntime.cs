@@ -27,6 +27,20 @@ internal sealed class AlphaArkModelMetadata
     public required Dictionary<string, AlphaArkTacticMeta> TacticsById { get; init; }
     public required Dictionary<string, int> ItemsById { get; init; }
     public required Dictionary<string, Dictionary<int, int>> ShopWidthByMode { get; init; }
+    public Dictionary<(string Name, bool Elite), int> SellPricesByOperator { get; init; } = [];
+
+    public int? ResolveSellPrice(string? name, bool? elite)
+    {
+        if (string.IsNullOrEmpty(name) || SellPricesByOperator.Count == 0)
+            return null;
+        if (elite is bool isElite)
+            return SellPricesByOperator.TryGetValue((name, isElite), out int exact) ? exact : null;
+        if (SellPricesByOperator.TryGetValue((name, false), out int normal)
+            && SellPricesByOperator.TryGetValue((name, true), out int golden)
+            && normal == golden)
+            return normal;
+        return null;
+    }
 
     public int? ResolveShopWidth(string? modeId, int level)
     {
@@ -193,6 +207,30 @@ internal sealed class AlphaArkModelMetadata
             }
         }
 
+        var sellPricesByOperator = new Dictionary<(string Name, bool Elite), int>();
+        string chessPath = Path.Combine(dataDir, "chess.json");
+        if (File.Exists(chessPath))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(chessPath, Encoding.UTF8));
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    var obj = prop.Value;
+                    if (obj.ValueKind != JsonValueKind.Object) continue;
+                    if (obj.TryGetProperty("isDiy", out var diyEl) && diyEl.ValueKind == JsonValueKind.True) continue;
+                    if (!obj.TryGetProperty("name", out var nameEl) || nameEl.ValueKind != JsonValueKind.String) continue;
+                    string? opName = nameEl.GetString();
+                    if (string.IsNullOrEmpty(opName)) continue;
+                    if (!obj.TryGetProperty("sellPrice", out var spEl) || spEl.ValueKind != JsonValueKind.Number
+                        || !spEl.TryGetInt32(out int sellPrice) || sellPrice < 0)
+                        continue;
+                    bool isGolden = obj.TryGetProperty("isGolden", out var gEl) && gEl.ValueKind == JsonValueKind.True;
+                    sellPricesByOperator.TryAdd((opName, isGolden), sellPrice);
+                }
+            }
+        }
+
         return new AlphaArkModelMetadata
         {
             ValidMaps = validMaps,
@@ -201,7 +239,8 @@ internal sealed class AlphaArkModelMetadata
             BountiesById = bountiesById,
             TacticsById = tacticsById,
             ItemsById = itemsById,
-            ShopWidthByMode = shopWidthByMode
+            ShopWidthByMode = shopWidthByMode,
+            SellPricesByOperator = sellPricesByOperator
         };
     }
 }

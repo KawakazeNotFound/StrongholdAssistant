@@ -816,6 +816,14 @@ export type ShopAdviceActionKind =
   | 'link'
   | 'offer'
 
+export type ShopBuyIntent = 'field' | 'merge' | 'mergeField' | 'hold' | 'sell' | 'equip'
+export type ShopPlacementPhase = 'midshop' | 'final'
+
+export interface ShopAdviceStep {
+  kind: ShopAdviceActionKind
+  label: string
+}
+
 export interface ShopAdviceCandidate {
   kind: ShopAdviceActionKind
   label: string
@@ -835,11 +843,15 @@ export interface ShopAdvice {
     shopSlot: number | null
     targetId: string | null
     label?: string | null
+    intent?: ShopBuyIntent | null
+    intentDetail?: string | null
   }
   /** 当前合法集内的 softmax 占比、前两项 logit 差及候选数。 */
   preference: null | { topShare: number; logitGap: number | null; legalCount: number }
   value?: number | null
   candidates?: ShopAdviceCandidate[] | null
+  planSteps?: ShopAdviceStep[] | null
+  placementPhase?: ShopPlacementPhase | null
 }
 
 export interface Settings {

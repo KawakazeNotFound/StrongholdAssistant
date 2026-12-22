@@ -1,6 +1,7 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte'
   import { field } from '../lib/field.svelte'
+  import type { ShopBuyIntent, ShopPlacementPhase } from '../lib/api'
   import Icon from './Icon.svelte'
 
   // 商店建议（设置「商店建议」打开才有）：支持 garrison-sp3（单人规程）与 AlphaArk（全模式）。
@@ -30,6 +31,7 @@
     ['model', '商店建议模型文件缺失或未就绪'],
     ['shopClosed', '展开游戏右下角商店后，将自动给出本步决策'],
     ['shopWaiting', '正在等待商店画面稳定…'],
+    ['fieldSyncing', '正在同步场上变化…'],
     ['mode', '只在单人规程里给建议'],
     ['targetCovenant', '先在「阵容」页追踪一套阵容，用它的核心盟约当本局目标'],
     ['unitIdentity', '场上或备战区有人没认出来，先点「场上」的「识别」'],
@@ -77,6 +79,30 @@
     }
     return act.kind
   })
+  const INTENT_TONE: Record<ShopBuyIntent, 'mint' | 'gold' | 'warm'> = {
+    field: 'mint',
+    mergeField: 'mint',
+    merge: 'mint',
+    hold: 'gold',
+    equip: 'gold',
+    sell: 'warm',
+  }
+  const PLACEMENT_PHASE_LABEL: Record<ShopPlacementPhase, string> = {
+    midshop: '中途调整 · 暂不精摆',
+    final: '终局精摆 · 摆完开战',
+  }
+  const intentDetail = $derived(act?.intentDetail?.trim() || null)
+  const intentTone = $derived(act?.intent ? INTENT_TONE[act.intent] : 'neutral')
+  const placementPhase = $derived(a?.status === 'ready' ? (a.placementPhase ?? null) : null)
+  const placementPhaseLabel = $derived(placementPhase ? PLACEMENT_PHASE_LABEL[placementPhase] : null)
+  const valueText = $derived.by(() => {
+    if (!engineBadge || !a || a.status !== 'ready') return null
+    if (typeof a.value !== 'number' || !Number.isFinite(a.value)) return null
+    const rounded = Math.abs(a.value) < 0.005 ? 0 : a.value
+    const sign = rounded >= 0 ? '+' : ''
+    return `估值 ${sign}${rounded.toFixed(2)}`
+  })
+  const planSteps = $derived(a?.status === 'ready' && a.planSteps && a.planSteps.length > 0 ? a.planSteps : [])
   const share = $derived(a?.preference ? Math.round(a.preference.topShare * 100) : null)
   const alts = $derived(a?.status === 'ready' && a.candidates && a.candidates.length > 1 ? a.candidates.slice(1, 3) : [])
   const ADAPT_FAMILY: Record<string, string> = { bounty: '悬赏决策', supply: '道具补给', shop: '机密商店', tactic: '战术决策' }
@@ -120,14 +146,26 @@
       {#if act}
         <span class="k">建议</span>
         <b>{label}</b>
+        {#if intentDetail}<span class="intent {intentTone}">{intentDetail}</span>{/if}
+        {#if placementPhaseLabel}<span class="phase" class:final={placementPhase === 'final'}>{placementPhaseLabel}</span>{/if}
         {#if engineBadge && field.plan?.goal === 'alphaark' && !field.planStale}<span class="board-hint">站位已标在下方棋盘</span>{/if}
         {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
-        {#if share !== null}<span class="p">把握 {share}%</span>{/if}
+        {#if valueText !== null || share !== null}
+          <span class="stats">
+            {#if valueText !== null}<span class="v" title="AlphaArk 价值网络局势估分（仅供参考，数值越高局势越优）">{valueText}</span>{/if}
+            {#if share !== null}<span class="p">把握 {share}%</span>{/if}
+          </span>
+        {/if}
       {:else}
         <span class="r">商店建议：{reason}</span>
         {#if engineBadge}<span class="tag off">{engineBadge}</span>{/if}
       {/if}
     </div>
+    {#if planSteps.length > 0}
+      <div class="plan-steps">
+        <span class="plan-k">后续：</span>{planSteps.map((s) => s.label).join(' → ')}
+      </div>
+    {/if}
     {#if alts.length > 0}
       <div class="alts">
         {#each alts as c, i (`${i}:${c.kind}:${c.label}`)}
@@ -203,14 +241,76 @@
     font-size: 10px;
     line-height: 1.5;
   }
-  .p {
+  .intent {
+    flex: none;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    font-size: 10px;
+    line-height: 1.5;
+  }
+  .intent.mint {
+    color: var(--mint);
+    border-color: rgb(var(--mint-rgb) / 0.5);
+    background: rgb(var(--mint-rgb) / 0.12);
+  }
+  .intent.gold {
+    color: var(--gold);
+    border-color: rgb(var(--gold-rgb) / 0.45);
+    background: rgb(var(--gold-rgb) / 0.1);
+  }
+  .intent.warm {
+    color: var(--red-fg);
+    border-color: rgb(var(--red-rgb) / 0.4);
+    background: rgb(var(--red-rgb) / 0.1);
+  }
+  .intent.neutral {
+    color: var(--fg-2);
+    border-color: var(--line);
+    background: var(--bg-2);
+  }
+  .phase {
+    flex: none;
+    padding: 0 5px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: var(--bg-2);
+    color: var(--fg-2);
+    font-size: 10px;
+    line-height: 1.5;
+  }
+  .phase.final {
+    color: var(--gold);
+    border-color: rgb(var(--gold-rgb) / 0.45);
+    background: rgb(var(--gold-rgb) / 0.1);
+  }
+  .stats {
     flex: none;
     margin-left: auto;
-    color: var(--fg-3);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
     font-variant-numeric: tabular-nums;
+  }
+  .v {
+    color: var(--fg-2);
+  }
+  .p {
+    color: var(--fg-3);
   }
   .r {
     min-width: 0;
+  }
+  .plan-steps {
+    padding-left: 19px;
+    color: var(--fg-2);
+    font-size: 11px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .plan-k {
+    color: var(--fg-3);
   }
   .alts {
     display: flex;

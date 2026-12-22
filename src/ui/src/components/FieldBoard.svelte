@@ -119,11 +119,21 @@
     } catch {}
   })
   const moveN = $derived(field.plan ? field.plan.moves.filter((m) => !sameCell(m.from, m.to)).length : 0)
+  const alphaPhase = $derived(app.shopAdvice?.status === 'ready' ? (app.shopAdvice.placementPhase ?? null) : null)
+  const isAlphaPreview = $derived(field.plan?.goal === 'alphaark' && alphaPhase === null)
+  const alphaHeading = $derived(
+    alphaPhase === 'midshop'
+      ? `AlphaArk 中途调整${moveN ? ` · 只挪 ${moveN} 人（暂不精摆）` : ''}`
+      : alphaPhase === 'final'
+        ? `AlphaArk 终局精摆${moveN ? ` · 挪 ${moveN} 人后开战` : ' · 已就位可开战'}`
+        : `AlphaArk 参考站位（先完成上方商店决策）`,
+  )
   const isPreviewing = $derived(previewPlan && !!field.plan && !field.planStale && moveN > 0 && !field.sandbox)
+  const showGhosts = $derived(showPlan && !isPreviewing && !isAlphaPreview)
   const isPlanMoved = (u: FieldUnit, at: FieldCell) =>
     !!field.plan?.moves.some((m) => sameCell(m.from, u) && sameCell(m.to, at) && !sameCell(m.from, m.to))
   const isPlanSrc = (u: FieldUnit) =>
-    showPlan && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
+    showGhosts && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
   const displayLayout = $derived.by(() => {
     if (!isPreviewing || !field.plan || field.planStale) return field.layout
     const targets = new Map<string, FieldCell>()
@@ -145,13 +155,13 @@
   // 推荐：每条 move 按 from 认人；人现在（含推演）不在推荐格上的，在推荐格上画虚影
   const placed = (m: PlacementMove) => field.layout.some((x) => sameCell(x.unit, m.from) && sameCell(x.at, m.to))
   const ghosts = $derived(
-    showPlan && !isPreviewing && field.plan
+    showGhosts && field.plan
       ? field.plan.moves.filter((m) => !placed(m)).map((m) => ({ ...m.to, operator: m.operator, facing: m.facing, fromZone: m.from.zone }))
       : [],
   )
   /** 已经站在推荐格上的人的朝向（显示小箭头） */
   const facingOf = (u: FieldUnit, at: FieldCell) =>
-    showPlan || isPreviewing ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
+    showGhosts || isPreviewing ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
   // 推荐目标（Settings.placementGoal）：改了宿主重算；旧宿主没有这一项时按平衡
   const GOALS = [
     { id: 'leak', label: '漏怪最少', tip: '尽量一只不漏，不管叠层' },
@@ -367,9 +377,9 @@
       title="{g ? `推荐：${g.operator}${g.facing ? `，朝${FACE[g.facing]}` : ''}（${g.fromZone === 'bench' ? '从整备区上场' : '从棋盘挪入'}）。` : ''}这格有人但没认出来？点一下加上"
     >
       {#if g}
-        <span class="plan">
+        <span class="plan" class:from-bench={g.fromZone === 'bench'}>
           <img src={asset.operator(g.operator)} alt="" draggable="false" />
-          <em class="ptag">{g.fromZone === 'bench' ? '上场' : '挪入'}</em>
+          <em class="ptag">{g.operator}</em>
           {#if g.facing}<i class="dir {g.facing}"></i>{/if}
         </span>
       {:else}
@@ -619,7 +629,7 @@
             </div>
             <div class="rh">
               {#if field.planStale}<em class="stale">场上变了，等重新算</em>
-              {:else if isAlphaArk}<em class="mv">AlphaArk 推荐{moveN ? ` · 挪 ${moveN} 人` : ''}</em>
+              {:else if isAlphaArk}<em class="mv">{alphaHeading}</em>
               {:else if pl.goal !== goal}<em class="stale">正在按「{GOALS.find((g) => g.id === goal)?.label}」重算…</em>
               {:else}<em class="mv">{moveN ? `游戏里要挪 ${moveN} 人` : '现在就是推荐站位'}</em>{/if}
               <span class="sp"></span>
@@ -1169,10 +1179,13 @@
     bottom: 0;
     padding: 0 2px;
     font-style: normal;
-    font-size: max(8px, calc(var(--cell) * 0.24));
-    line-height: 1.25;
+    font-size: max(8px, calc(var(--cell) * 0.22));
+    line-height: 1.15;
     font-weight: 700;
     text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     color: var(--mint-ink);
     background: color-mix(in srgb, var(--mint) 92%, black);
     pointer-events: none;

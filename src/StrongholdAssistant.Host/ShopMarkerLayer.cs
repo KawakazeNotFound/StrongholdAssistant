@@ -49,14 +49,15 @@ public sealed class ShopMarkerLayer : Canvas
             var r = item.CardRegion;
             double w = r.Width * width, h = r.Height * height;
             int kind = KindOf(item);
+            var markerTag = (kind, item.IsAdvice ? item.AdviceTag : null);
             if (_markers.TryGetValue(item.Id, out var old) &&
-                (!Equals(old.Tag, kind)
+                (!Equals(old.Tag, markerTag)
                     || Math.Abs(old.Width - w) > SizeTolerancePx
                     || Math.Abs(old.Height - h) > SizeTolerancePx))
                 Retire(item.Id, animate && !resized);
             if (!_markers.TryGetValue(item.Id, out var marker))
             {
-                marker = Create(w, h, kind, animate && !resized, GetStyle(kind), _styles.Labels);
+                marker = Create(w, h, kind, markerTag.Item2, animate && !resized, GetStyle(kind), _styles.Labels);
                 _markers.Add(item.Id, marker);
                 Children.Add(marker);
                 if (animate && !resized) Appear(marker);
@@ -112,7 +113,7 @@ public sealed class ShopMarkerLayer : Canvas
     }
 
 
-    private static Canvas Create(double w, double h, int kind, bool animate, MarkerStyle style, bool labels)
+    private static Canvas Create(double w, double h, int kind, string? adviceTag, bool animate, MarkerStyle style, bool labels)
     {
         bool secondary = kind == 0, key = kind == 2, advice = kind == 3;
         var color = (Color)ColorConverter.ConvertFromString(style.Color);
@@ -126,7 +127,7 @@ public sealed class ShopMarkerLayer : Canvas
         double thickness = (secondary ? .012 : .017) * w;
         var canvas = new Canvas
         {
-            Width = w, Height = h, Tag = kind,
+            Width = w, Height = h, Tag = (kind, advice ? adviceTag : null),
             RenderTransformOrigin = new Point(.5, .5), RenderTransform = new ScaleTransform(1, 1)
         };
         void Add(FrameworkElement element, double x, double y)
@@ -208,7 +209,7 @@ public sealed class ShopMarkerLayer : Canvas
             });
         content.Children.Add(new TextBlock
         {
-            Text = advice ? "AI 建议" : secondary ? "可抓" : key ? "关键" : "追踪", Foreground = secondary ? main : dark,
+            Text = advice ? (string.IsNullOrEmpty(adviceTag) ? "AI 建议" : $"AI · {adviceTag}") : secondary ? "可抓" : key ? "关键" : "追踪", Foreground = secondary ? main : dark,
             FontFamily = new FontFamily("Microsoft YaHei UI"), FontSize = .08 * w,
             FontWeight = secondary ? FontWeights.SemiBold : FontWeights.Bold
         });

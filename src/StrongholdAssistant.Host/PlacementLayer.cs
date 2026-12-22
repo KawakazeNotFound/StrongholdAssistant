@@ -8,7 +8,7 @@ namespace StrongholdAssistant.Host;
 
 // 独立绘制输入；任务 170 合入后在接线处转换，不共用推荐算法模型。
 public sealed record OverlayPlacementMove(string Operator, FieldCell From, FieldCell To, string? Facing);
-public sealed record OverlayPlacementPlan(string BasedOn, IReadOnlyList<OverlayPlacementMove> Moves);
+public sealed record OverlayPlacementPlan(string BasedOn, IReadOnlyList<OverlayPlacementMove> Moves, string? Phase = null);
 
 public sealed class PlacementLayer : Canvas
 {
@@ -19,6 +19,7 @@ public sealed class PlacementLayer : Canvas
         if (!double.IsFinite(width) || !double.IsFinite(height) || width <= 0 || height <= 0) return;
         // 新输入计算期间保留上一份推荐；离局、无棋盘和主动关闭仍由宿主清除。
         if (!enabled || plan is null || field is null || projection is null) return;
+        if (string.Equals(plan.Phase, "preview", StringComparison.Ordinal)) return;
         var moves = plan.Moves.Where(m => m.From != m.To).ToArray();
         var arrivals = moves.Select(m => m.To).Where(cell => cell.Zone == "board").ToHashSet();
         foreach (var move in moves.OrderByDescending(m => m.To.Zone == "bench"))

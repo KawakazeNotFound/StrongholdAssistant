@@ -42,6 +42,8 @@ public sealed partial class HostApi
     private bool _lastDetailVisible;
     private long _fieldSurfaceGeneration;
     private readonly AlphaArkFieldThrottle _alphaArkFieldThrottle = new();
+    private readonly AlphaArkRoundMemory _alphaArkRoundMemory = new();
+    private int _alphaArkDeploySyncInFlight;
 
     internal static bool ShouldRunAlphaArkFieldScan(
         int? fieldRound,
@@ -167,6 +169,12 @@ public sealed partial class HostApi
         // 命令等待首份结果时消费下一张正常扫描的休整帧；自动认人设置可以保持关闭。
         bool requested;
         lock (_fieldGate) requested = _fieldReader != null && _nextField != null && economy is { IsRest: true } && mainScreen;
+        int? remainingDeploy = economy?.RemainingDeploy;
+        bool deployChanged = alphaArkEngine && _alphaArkFieldThrottle.IsDeployChanged(remainingDeploy);
+        bool deploySyncPending = alphaArkEngine && (deployChanged || Volatile.Read(ref _alphaArkDeploySyncInFlight) != 0);
+        bool finalLocked;
+        lock (_fieldGate)
+            finalLocked = alphaArkEngine && IsAlphaArkFinalLockActiveLocked(economy?.Round, economy, promoBanner);
         if (!advice)
         {
             if (alphaArkFreeze)
@@ -177,7 +185,10 @@ public sealed partial class HostApi
             {
                 Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
                 LeaveAdviceShop(interrupted: true, clearMessage: false);
-                _ = UpdateCollapsedAlphaArkPlacementAsync();
+                if (deploySyncPending && !finalLocked)
+                    PublishAlphaArkStatus("fieldSyncing");
+                else
+                    _ = UpdateCollapsedAlphaArkPlacementAsync();
             }
             else
             {
@@ -192,17 +203,23 @@ public sealed partial class HostApi
         if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice && !alphaArkRest && !alphaArkFreeze) return;
         if ((advice || alphaArkRest) && alphaArkEngine && !Settings.Collect && !requested)
         {
-            // Fire AlphaArk immediately without waiting ~2.1s for board/bench OCR.
-            if (advice) _ = UpdateShopAdviceAsync();
+            // Fire AlphaArk immediately without waiting ~2.1s for board/bench OCR, unless remainingDeploy just changed and Field is stale.
+            if (advice)
+            {
+                if (deploySyncPending && !finalLocked)
+                    PublishAlphaArkStatus("fieldSyncing");
+                else
+                    _ = UpdateShopAdviceAsync();
+            }
             string shopKey = advice
                 ? string.Join("|", shop.OrderBy(c => c.SlotIndex).Select(c => $"{c.SlotIndex}:{c.Name}"))
                 : "collapsed";
-            int? remainingDeploy = economy?.RemainingDeploy;
             long nowTicks = Environment.TickCount64;
             bool needFieldScan = _alphaArkFieldThrottle.ShouldScan(
                 Field?.Round, economy?.Round, shopKey, remainingDeploy, nowTicks);
             if (_fieldReader is null || !needFieldScan || !await _fieldScanGate.WaitAsync(0)) return;
             _alphaArkFieldThrottle.RecordScan(shopKey, remainingDeploy, nowTicks);
+            if (deployChanged) Volatile.Write(ref _alphaArkDeploySyncInFlight, 1);
             var frameCopy = (byte[])frame.Clone();
             var shopCopy = shop.ToArray();
             long startShopVersion = Volatile.Read(ref _shopStateVersion);
@@ -222,15 +239,30 @@ public sealed partial class HostApi
                         return;
                     }
                     bool nowFrozen;
-                    lock (_fieldGate) nowFrozen = _fieldSurfaceGeneration != startSurfaceGeneration || _lastDetailVisible;
+                    int? latestRemainingDeploy;
+                    lock (_fieldGate)
+                    {
+                        nowFrozen = _fieldSurfaceGeneration != startSurfaceGeneration || _lastDetailVisible;
+                        latestRemainingDeploy = _matchRest?.Economy.RemainingDeploy;
+                    }
                     if (nowFrozen) return;
+                    if (_alphaArkFieldThrottle.IsDeployChanged(latestRemainingDeploy))
+                    {
+                        _alphaArkFieldThrottle.InvalidateScan();
+                        return;
+                    }
+                    Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
                     _ = scanAdvice ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
                 }
                 catch (Exception ex)
                 {
                     ASPAssistant.Core.AppLogger.Warn("Field", $"AlphaArk background field scan failed: {ex.Message}");
                 }
-                finally { _fieldScanGate.Release(); }
+                finally
+                {
+                    Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
+                    _fieldScanGate.Release();
+                }
             });
             return;
         }
@@ -251,6 +283,7 @@ public sealed partial class HostApi
         using (FieldRecognitionTiming.Measure("fieldWait")) await _fieldScanGate.WaitAsync();
         try
         {
+            lock (_fieldGate) _alphaArkFinalLock = null;
             await ReadFieldCoreAsync(frame, at, economy, mainScreen, shopVisible, shop, true);
             if (Settings.ShopAdvice && AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
                 _ = shopVisible ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
@@ -303,6 +336,7 @@ public sealed partial class HostApi
                 identityToken.ThrowIfCancellationRequested();
                 FieldState? changed = null;
                 bool publish = Settings.FieldAuto || force;
+                bool promoBanner = PromoBannerVisible?.Invoke() == true;
                 lock (_fieldGate)
                 {
                     if (identityToken.IsCancellationRequested
@@ -317,6 +351,8 @@ public sealed partial class HostApi
                     _collectionComparisons = Settings.Collect ? [] : null;
                     using (FieldRecognitionTiming.Measure("tracker"))
                         if (_fieldTracker.Observe(observation, Settings.FieldAuto || AdviceMode || force || requested, force || requested)) changed = _fieldTracker.State;
+                    bool suppressMask = IsAlphaArkFinalLockActiveLocked(_fieldTracker.State?.Round, economy, promoBanner);
+                    _alphaArkRoundMemory.Observe(_fieldTracker.State, suppressMaskRecording: suppressMask);
                     if (observation.MainScreen && observation.IsRest && _fieldTracker.State is { } current && current.Round == observation.Round)
                     {
                         _nextField?.TrySetResult(current);
@@ -372,8 +408,10 @@ public sealed partial class HostApi
         {
             var before = _fieldTracker.State?.Units.FirstOrDefault(u => u.Cell == cell)?.Operator;
             changed = _fieldTracker.SetOperator(cell, name, DateTimeOffset.UtcNow);
+            if (changed) _alphaArkFinalLock = null;
             CollectAnswer("answer", cell, before, name, _fieldTracker.State);
             state = _fieldTracker.State!;
+            _alphaArkRoundMemory.Observe(state);
         }
         if (changed)
         {
@@ -392,6 +430,8 @@ public sealed partial class HostApi
         InvalidateCollectionFrame();
         _fieldRestRound = null;
         _alphaArkFieldThrottle.Reset();
+        _alphaArkRoundMemory.Reset();
+        Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
         Volatile.Write(ref _lastObservedShopStateSig, null);
         Interlocked.Increment(ref _shopStateVersion);
         ResetPlacement();
