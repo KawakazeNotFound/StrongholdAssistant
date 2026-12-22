@@ -320,6 +320,8 @@ let settings: Settings = {
   uiAccent: new URLSearchParams(location.search).get('accent') ?? '', // ?accent=%2322c55e
   shopMarkers: true,
   shopAdvice: location.search.includes('advice'),
+  shopAdviceEngine: 'garrison-sp3',
+  alphaArkModelsDir: '',
   shopScanSpeed: 'normal',
   routes: { enabled: false, display: 'always', peekSeconds: 6, hotkey: 'Alt+R', overlap: 'cycle', cycleSeconds: 2.2, fly: 'main', side: 'auto' },
   overlayLayers: { placement: true, pending: true, upgrade: true },
@@ -714,6 +716,12 @@ export const mockApi: Api = {
       : { stateRevision: 1, modelId: 'garrison-sp3', status: 'ready', missingInputs: ['hand'], action: { kind: 'buy', shopSlot: 1, targetId: catalog.operators[3].charId }, preference: { topShare: 0.62, logitGap: 1.4, legalCount: 6 } }), 300)
     return () => clearTimeout(t)
   },
+  getShopAdviceEngines: () => wait([
+    { id: 'garrison-sp3', label: 'garrison-sp3（单人规程）', available: true, version: 'garrison-sp3-v0.1-06d6bf9' },
+    { id: 'alphaark_alldiy', label: 'AlphaArk 全自选联机绝境版', available: false, reason: '未找到模型目录' },
+    { id: 'alphaark_bloodwolf', label: 'AlphaArk 血狼P2超叠版', available: false, reason: '未找到模型目录' },
+    { id: 'alphaark', label: 'AlphaArk 原版', available: false, reason: '未找到模型目录' },
+  ], 0),
   onPlacement: (cb) => {
     placementListeners.add(cb)
     return () => placementListeners.delete(cb)

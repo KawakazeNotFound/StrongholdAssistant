@@ -87,6 +87,7 @@ export const bridgeApi: Api = {
   logUiError: call('logUiError'),
   settings: call('settings'),
   saveSettings: call('saveSettings'),
+  getShopAdviceEngines: call('getShopAdviceEngines'),
   appInfo: call('appInfo'),
   checkUpdate: call('checkUpdate'),
   validateGithubToken: call('validateGithubToken'),

@@ -1,3 +1,5 @@
+using System.Drawing;
+using System.Drawing.Imaging;
 using ASPAssistant.Core.Services;
 using ASPAssistant.Core.Models;
 
@@ -60,5 +62,302 @@ public sealed class EconomyReaderTests(ASPAssistant.Tests.Services.EnemyRecognit
         Assert.Equal(result, await reader.ReadAsync(bytes, 1920, 1080));
     }
 
+    [Theory]
+    [InlineData("0", 0)]
+    [InlineData("3", 3)]
+    public async Task ReadsRemainingDeployFromTightLineCropWhenControlsOmitsDigit(string digitText, int expectedDeploy)
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合2", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) =>
+                [
+                    new("冻结", (1500, 580, 50, 28)),
+                    new("剩余可放置角色：", (1500, 620, 180, 28)),
+                    new("江", (1685, 620, 24, 28)),
+                    new("刷新", (1750, 720, 48, 28)),
+                ],
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (1680, 616, 56, 36) => [new(digitText, (x, y, w, h))],
+                (1738, 688, 24, 27) => [new("1", (x, y, w, h))],
+                _ => [],
+            },
+        };
 
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(2, result.Round);
+        Assert.True(result.IsRest);
+        Assert.Equal(expectedDeploy, result.RemainingDeploy);
+        Assert.Equal(1, result.RefreshCost);
+        Assert.Equal(0, result.FreeRefreshCount);
+        Assert.Contains((1680, 616, 56, 36), ocr.LineCalls);
+    }
+
+    [Fact]
+    public async Task RejectsOutOfRangeRemainingDeployFromTightLineCrop()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合2", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) =>
+                [
+                    new("剩余可放置角色：", (1500, 620, 180, 28)),
+                    new("刷新", (1750, 720, 48, 28)),
+                ],
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (1680, 616, 56, 36) => [new("15", (x, y, w, h))],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Null(result.RemainingDeploy);
+    }
+
+    [Theory]
+    [InlineData("FREEx2", 0, 2)]
+    [InlineData("免费", 0, 1)]
+    public async Task ParsesFreeRefreshCountOnControls(string freeText, int expectedCost, int expectedFreeCount)
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合3", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) =>
+                [
+                    new("剩余可放置角色：2", (1500, 620, 200, 28)),
+                    new(freeText, (1710, 680, 70, 24)),
+                    new("刷新", (1750, 720, 48, 28)),
+                ],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(expectedCost, result.RefreshCost);
+        Assert.Equal(expectedFreeCount, result.FreeRefreshCount);
+    }
+
+    [Fact]
+    public async Task ParsesSplitFreeAndMultiplierTokens()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合3", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) =>
+                [
+                    new("剩余可放置角色：4", (1500, 620, 200, 28)),
+                    new("FREE", (1700, 680, 50, 24)),
+                    new("x3", (1752, 680, 28, 24)),
+                    new("刷新", (1750, 720, 48, 28)),
+                ],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(0, result.RefreshCost);
+        Assert.Equal(3, result.FreeRefreshCount);
+    }
+
+    [Fact]
+    public async Task SetsFreeRefreshCountZeroForPaidRefreshAndNullWhenMissing()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var paidOcr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合4", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) => [new("刷新", (1750, 720, 48, 28))],
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (1738, 688, 24, 27) => [new("1", (x, y, w, h))],
+                _ => [],
+            },
+        };
+
+        var paid = await new EconomyReader(paidOcr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+        Assert.Equal(1, paid.RefreshCost);
+        Assert.Equal(0, paid.FreeRefreshCount);
+
+        var missingOcr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合4", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (1445, 555, 475, 235) => [new("冻结", (1500, 580, 50, 28))],
+                _ => [],
+            },
+        };
+
+        var missing = await new EconomyReader(missingOcr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+        Assert.Null(missing.RefreshCost);
+        Assert.Null(missing.FreeRefreshCount);
+    }
+
+    [Fact]
+    public async Task PreservesFreeRefreshCountOnMaxLevelEarlyReturn()
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合10", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (0, 777, 1632, 302) => [new("已满级", (100, 960, 80, 30))],
+                (1445, 555, 475, 235) =>
+                [
+                    new("剩余可放置角色：3", (1500, 620, 200, 28)),
+                    new("FREEx2", (1710, 680, 70, 24)),
+                    new("刷新", (1750, 720, 48, 28)),
+                ],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(6, result.Level);
+        Assert.Null(result.UpgradeCost);
+        Assert.Equal(3, result.RemainingDeploy);
+        Assert.Equal(0, result.RefreshCost);
+        Assert.Equal(2, result.FreeRefreshCount);
+    }
+
+    [Fact]
+    public async Task RoundDigitsXReusesSmallNarrowingButResetsAfterLargeDrift()
+    {
+        int frameIndex = 0;
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => frameIndex switch
+                {
+                    0 => [new("回合", (650, 20, 60, 32)), new("休息一下", (750, 20, 100, 32))],
+                    1 => [new("回合", (650, 20, 56, 32)), new("休息一下", (750, 20, 100, 32))],
+                    2 => [new("回合", (764, 20, 80, 32)), new("休息一下", (880, 20, 100, 32))],
+                    _ => [new("回合", (650, 20, 60, 32)), new("休息一下", (750, 20, 100, 32))],
+                },
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (715, 20, 52, 32) => [new("3", (x, y, w, h))],
+                (849, 20, 52, 32) => [new("4", (x, y, w, h))],
+                _ => [],
+            },
+        };
+
+        var reader = new EconomyReader(ocr, GameShopTheme.Terminal);
+
+        frameIndex = 0;
+        var r0 = await reader.ReadAsync(CreateBlankFrame(1920, 1080, 0), 1920, 1080, uiScale: 1.0);
+        Assert.Equal(3, r0.Round);
+        Assert.Equal((715, 20, 52, 32), ocr.LineCalls.Last(c => c.Y < 100));
+
+        // 4px narrower animation box reuses previous offset (715 instead of 711).
+        frameIndex = 1;
+        var r1 = await reader.ReadAsync(CreateBlankFrame(1920, 1080, 40), 1920, 1080, uiScale: 1.0);
+        Assert.Equal(3, r1.Round);
+        Assert.Equal((715, 20, 52, 32), ocr.LineCalls.Last(c => c.Y < 100));
+
+        // Outlier wide/shifted frame temporarily moves to 849.
+        frameIndex = 2;
+        var r2 = await reader.ReadAsync(CreateBlankFrame(1920, 1080, 80), 1920, 1080, uiScale: 1.0);
+        Assert.Equal(4, r2.Round);
+        Assert.Equal((849, 20, 52, 32), ocr.LineCalls.Last(c => c.Y < 100));
+
+        // Subsequent normal frame resets back to 715 instead of staying stuck at 849.
+        frameIndex = 3;
+        var r3 = await reader.ReadAsync(CreateBlankFrame(1920, 1080, 120), 1920, 1080, uiScale: 1.0);
+        Assert.Equal(3, r3.Round);
+        Assert.Equal((715, 20, 52, 32), ocr.LineCalls.Last(c => c.Y < 100));
+    }
+
+    [Theory]
+    [InlineData("I", 1)]
+    [InlineData("Lo", null)]
+    public async Task RetriesTightInnerBoxForGlowingTerminalLevelOne(string tightText, int? expectedLevel)
+    {
+        var frame = CreateBlankFrame(1920, 1080);
+        var ocr = new ScriptedOcrEngine
+        {
+            OnRegion = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (614, 0, 480, 97) => [new("回合1", (650, 20, 80, 32)), new("休息一下", (750, 20, 100, 32))],
+                (0, 777, 1632, 302) => [new("升级", (100, 960, 80, 30))],
+                _ => [],
+            },
+            OnLine = (x, y, w, h) => (x, y, w, h) switch
+            {
+                (92, 897, 96, 58) => [new("Lo", (x, y, w, h))],
+                (108, 902, 64, 52) => [new(tightText, (x, y, w, h))],
+                _ => [],
+            },
+        };
+
+        var result = await new EconomyReader(ocr, GameShopTheme.Terminal).ReadAsync(frame, 1920, 1080, uiScale: 1.0);
+
+        Assert.Equal(expectedLevel, result.Level);
+        Assert.Contains((92, 897, 96, 58), ocr.LineCalls);
+        Assert.Contains((108, 902, 64, 52), ocr.LineCalls);
+    }
+
+    private static byte[] CreateBlankFrame(int width, int height, byte shade = 0)
+    {
+        using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppArgb);
+        if (shade > 0)
+        {
+            using var g = Graphics.FromImage(bitmap);
+            g.Clear(Color.FromArgb(255, shade, shade, shade));
+        }
+        using var stream = new MemoryStream();
+        bitmap.Save(stream, ImageFormat.Png);
+        return stream.ToArray();
+    }
+
+    private sealed class ScriptedOcrEngine : IOcrEngine
+    {
+        public Func<int, int, int, int, IReadOnlyList<OcrTextResult>> OnRegion { get; init; } = (_, _, _, _) => [];
+        public Func<int, int, int, int, IReadOnlyList<OcrTextResult>> OnLine { get; init; } = (_, _, _, _) => [];
+        public List<(int X, int Y, int W, int H)> LineCalls { get; } = [];
+
+        public Task<IReadOnlyList<OcrTextResult>> RecognizeRegionAsync(byte[] pngBytes, int x, int y, int width, int height)
+            => Task.FromResult(OnRegion(x, y, width, height));
+
+        public Task<IReadOnlyList<OcrTextResult>> RecognizeLineAsync(byte[] pngBytes, int x, int y, int width, int height)
+        {
+            LineCalls.Add((x, y, width, height));
+            return Task.FromResult(OnLine(x, y, width, height));
+        }
+
+        public Task<string?> FindCandidateInRegionAsync(byte[] pngBytes, int x, int y, int width, int height,
+            IReadOnlyList<string> candidates)
+            => Task.FromResult<string?>(null);
+    }
 }

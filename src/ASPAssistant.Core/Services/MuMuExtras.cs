@@ -18,21 +18,80 @@ public static class MuMuExtras
         var root = mumu?["path"]?.GetValue<string>();
         var index = mumu?["index"]?.GetValue<int>() ?? 0;
         var library = mumu?["lib"]?.GetValue<string>();
-        string? FindLibrary(string directory) => new[] { "nx_main", "shell" }
-            .Select(folder => System.IO.Path.Combine(directory, folder, "sdk", "external_renderer_ipc.dll"))
-            .FirstOrDefault(exists);
+        static string? FindLibrary(string directory, string? adbDir, Func<string, bool> fileExists, out bool isTopLevel)
+        {
+            var nxMain = System.IO.Path.Combine(directory, "nx_main", "sdk", "external_renderer_ipc.dll");
+            if (fileExists(nxMain))
+            {
+                isTopLevel = true;
+                return nxMain;
+            }
+            if (adbDir is not null)
+            {
+                var nxDevicePrefix = System.IO.Path.Combine(directory, "nx_device") + System.IO.Path.DirectorySeparatorChar;
+                if (adbDir.StartsWith(nxDevicePrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    var adbSdk = System.IO.Path.Combine(adbDir, "sdk", "external_renderer_ipc.dll");
+                    if (fileExists(adbSdk))
+                    {
+                        isTopLevel = true;
+                        return adbSdk;
+                    }
+                }
+            }
+            string[] fallbackCandidates =
+            [
+                System.IO.Path.Combine(directory, "shell", "sdk", "external_renderer_ipc.dll"),
+                System.IO.Path.Combine(directory, "sdk", "external_renderer_ipc.dll")
+            ];
+            isTopLevel = false;
+            return fallbackCandidates.FirstOrDefault(fileExists);
+        }
+        static string? FindManager(string? startDir, Func<string, bool> fileExists)
+        {
+            var dir = startDir;
+            for (var level = 0; level <= 3 && dir is not null; level++)
+            {
+                var found = new[]
+                {
+                    System.IO.Path.Combine(dir, "MuMuManager.exe"),
+                    System.IO.Path.Combine(dir, "nx_main", "MuMuManager.exe"),
+                    System.IO.Path.Combine(dir, "shell", "MuMuManager.exe")
+                }.FirstOrDefault(fileExists);
+                if (found is not null) return found;
+                dir = System.IO.Path.GetDirectoryName(dir);
+            }
+            return null;
+        }
+        var adbDir = System.IO.Path.GetDirectoryName(device.AdbPath);
         if (root is null)
         {
-            root = System.IO.Path.GetDirectoryName(device.AdbPath);
-            for (var level = 0; level <= 2 && root is not null; level++)
+            var candidate = adbDir;
+            string? fallbackRoot = null;
+            string? fallbackLibrary = null;
+            for (var level = 0; level <= 3 && candidate is not null; level++)
             {
-                library = FindLibrary(root);
-                if (library is not null) break;
-                root = System.IO.Path.GetDirectoryName(root);
+                var lib = FindLibrary(candidate, adbDir, exists, out var isTopLevel);
+                if (lib is not null)
+                {
+                    if (isTopLevel)
+                    {
+                        root = candidate;
+                        library = lib;
+                        break;
+                    }
+                    if (fallbackRoot is null)
+                    {
+                        fallbackRoot = candidate;
+                        fallbackLibrary = lib;
+                    }
+                }
+                candidate = System.IO.Path.GetDirectoryName(candidate);
             }
+            root ??= fallbackRoot;
+            library ??= fallbackLibrary;
             if (root is null || library is null) return null;
-            var manager = new[] { System.IO.Path.Combine(root, "MuMuManager.exe"),
-                System.IO.Path.Combine(root, "shell", "MuMuManager.exe") }.FirstOrDefault(exists);
+            var manager = FindManager(root, exists) ?? FindManager(adbDir, exists);
             int? managerIndex = null;
             if (manager is not null)
             {
@@ -47,7 +106,7 @@ public static class MuMuExtras
                 || (managerIndex is null && (port < 16384 || port > 65535 || (port - 16384) % 32 != 0))) return null;
             index = managerIndex ?? (port - 16384) / 32;
         }
-        library ??= FindLibrary(root);
+        library ??= FindLibrary(root, adbDir, exists, out _);
         if (library is null) return null;
         if (extras is null) config["extras"] = extras = new JsonObject();
         if (mumu is null) extras["mumu"] = mumu = new JsonObject();

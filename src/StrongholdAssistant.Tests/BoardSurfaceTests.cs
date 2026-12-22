@@ -101,6 +101,59 @@ public sealed class BoardSurfaceTests(EnemyRecognitionFixture fixture, ITestOutp
         var ocr = new Mock<IOcrEngine>();
         ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>()))
             .ReturnsAsync(new OcrTextResult[] { new(label, (1700, 140, 180, 40)) });
-        Assert.True(await new BoardSurfaceReader(ocr.Object).IsMainScreenAsync([], 1920, 1080));
+        var reader = new BoardSurfaceReader(ocr.Object);
+        Assert.True(await reader.IsMainScreenAsync([], 1920, 1080));
+        Assert.False(reader.PromoBannerVisible);
+        ocr.Verify(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>()), Times.Once);
+    }
+
+    [Fact]
+    public async Task PromoBannerAllowsMainScreenAndSetsPromoFlag()
+    {
+        var ocr = new Mock<IOcrEngine>();
+        ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1620, 100, 300, 160))
+            .ReturnsAsync([]);
+        ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1300, 80, 600, 190))
+            .ReturnsAsync([new OcrTextResult("请选择奖励", (1460, 140, 220, 42))]);
+        using var bitmap = new Bitmap(1920, 1080);
+        using (var g = Graphics.FromImage(bitmap))
+        {
+            g.Clear(Color.FromArgb(24, 24, 24));
+            // 实测 Terminal「请选择奖励」[i] 横幅深青底色
+            using var teal = new SolidBrush(Color.FromArgb(25, 116, 99));
+            g.FillRectangle(teal, 1300, 100, 200, 140);
+        }
+        var reader = new BoardSurfaceReader(ocr.Object);
+        Assert.True(await reader.IsMainScreenAsync([], bitmap, 1920, 1080));
+        Assert.True(reader.PromoBannerVisible);
+    }
+
+    [Theory]
+    [InlineData("当前无法进行选择")]
+    [InlineData("")]
+    public async Task NonPromoFramesStayRejectedWithoutSettingPromoFlag(string bannerText)
+    {
+        var ocr = new Mock<IOcrEngine>();
+        ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1620, 100, 300, 160))
+            .ReturnsAsync([]);
+        ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1300, 80, 600, 190))
+            .ReturnsAsync(string.IsNullOrEmpty(bannerText) ? [] : [new OcrTextResult(bannerText, (1560, 150, 240, 40))]);
+        var reader = new BoardSurfaceReader(ocr.Object);
+        Assert.False(await reader.IsMainScreenAsync([], null, 1920, 1080));
+        Assert.False(reader.PromoBannerVisible);
+    }
+
+    [Fact]
+    public async Task DarkFrameSkipsPromoOcrPrefilter()
+    {
+        var ocr = new Mock<IOcrEngine>();
+        ocr.Setup(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), 1620, 100, 300, 160))
+            .ReturnsAsync([]);
+        using var bitmap = new Bitmap(1920, 1080);
+        using (var g = Graphics.FromImage(bitmap)) g.Clear(Color.FromArgb(24, 24, 24));
+        var reader = new BoardSurfaceReader(ocr.Object);
+        Assert.False(await reader.IsMainScreenAsync([], bitmap, 1920, 1080));
+        Assert.False(reader.PromoBannerVisible);
+        ocr.Verify(e => e.RecognizeRegionAsync(It.IsAny<byte[]>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>(), It.IsAny<int>()), Times.Once);
     }
 }

@@ -68,6 +68,11 @@ public sealed class HostSettingsStore(string path)
             PlazaNotices = json["plazaNotices"]?.GetValue<bool>() ?? true,
             Routes = RouteOverlaySettings.Load(json["routes"]),
             ShopAdvice = json["shopAdvice"]?.GetValue<bool>() ?? false,
+            ShopAdviceEngine = json["shopAdviceEngine"] is JsonValue engineValue
+                && engineValue.TryGetValue<string>(out var engine)
+                && IsValidShopAdviceEngine(engine) ? engine : "garrison-sp3",
+            AlphaArkModelsDir = json["alphaArkModelsDir"] is JsonValue dirValue
+                && dirValue.TryGetValue<string>(out var modelsDir) ? modelsDir.Trim() : "",
             OverlayLayers = json["overlayLayers"]?.Deserialize<OverlayLayerSettings>(HostApi.JsonOptions) ?? new(),
             MarkerStyles = MarkerStyles.Load(json["markerStyles"]),
             ShopScanSpeed = json["shopScanSpeed"] is JsonValue speedValue
@@ -109,6 +114,9 @@ public sealed class HostSettingsStore(string path)
         "workbench" => true, "sidebar" => false, _ => LoadDock().LastWorkbench
     };
 
+    public static bool IsValidShopAdviceEngine(string? engine) =>
+        engine is "garrison-sp3" or "alphaark_alldiy" or "alphaark_bloodwolf" or "alphaark";
+
     public static void ValidateSides(SettingsDto settings)
     {
         if (settings.DockSide is not ("auto" or "left" or "right"))
@@ -133,6 +141,10 @@ public sealed class HostSettingsStore(string path)
         if (settings.OverlayLayers is null) throw new ArgumentException("覆盖层设置无效。");
         if (settings.ShopScanSpeed is not ("normal" or "fast"))
             throw new ArgumentException("商店识别速度无效。");
+        if (!IsValidShopAdviceEngine(settings.ShopAdviceEngine))
+            throw new ArgumentException("商店建议引擎无效。");
+        if (settings.AlphaArkModelsDir is null)
+            throw new ArgumentException("AlphaArk 模型目录无效。");
         if (settings.UiSkin is not ("follow" or "terminal" or "ursus" or "closure" or "classic" or "glass" or "round"))
             throw new ArgumentException("界面主题无效。");
         if (settings.UiScheme is not ("system" or "dark" or "light"))

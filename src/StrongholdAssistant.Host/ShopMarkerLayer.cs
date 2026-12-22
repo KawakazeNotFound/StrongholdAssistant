@@ -11,6 +11,7 @@ namespace StrongholdAssistant.Host;
 /// <summary>覆盖层和离屏验收共用的卡身标记画布。</summary>
 public sealed class ShopMarkerLayer : Canvas
 {
+    private static readonly MarkerStyle AdviceStyle = new(true, "#22E3B2");
     private readonly Dictionary<string, FrameworkElement> _markers = [];
     private (double Width, double Height) _viewport;
     private MarkerStyles _styles = new();
@@ -39,13 +40,14 @@ public sealed class ShopMarkerLayer : Canvas
             Children.Clear();
             _markers.Clear();
         }
-        var tracked = items.Where(i => (i.IsTracked || i.IsSecondary) && GetStyle(i.IsTracked ? (i.IsKey ? 2 : 1) : 0).Show).ToDictionary(i => i.Id);
+        static int KindOf(ShopItem i) => i.IsAdvice ? 3 : i.IsTracked ? (i.IsKey ? 2 : 1) : 0;
+        var tracked = items.Where(i => i.IsAdvice || ((i.IsTracked || i.IsSecondary) && GetStyle(KindOf(i)).Show)).ToDictionary(i => i.Id);
         foreach (var id in _markers.Keys.Except(tracked.Keys).ToArray()) Retire(id, animate && !resized);
         foreach (var item in tracked.Values)
         {
             var r = item.CardRegion;
             double w = r.Width * width, h = r.Height * height;
-            int kind = item.IsTracked ? (item.IsKey ? 2 : 1) : 0;
+            int kind = KindOf(item);
             if (_markers.TryGetValue(item.Id, out var old) &&
                 (!Equals(old.Tag, kind) || old.Width != w || old.Height != h))
                 Retire(item.Id, animate && !resized);
@@ -61,7 +63,7 @@ public sealed class ShopMarkerLayer : Canvas
         }
     }
 
-    private MarkerStyle GetStyle(int kind) => kind == 2 ? _styles.Key : kind == 1 ? _styles.Tracked : _styles.Pickable;
+    private MarkerStyle GetStyle(int kind) => kind == 3 ? AdviceStyle : kind == 2 ? _styles.Key : kind == 1 ? _styles.Tracked : _styles.Pickable;
 
     private void Retire(string id, bool animate)
     {
@@ -109,7 +111,7 @@ public sealed class ShopMarkerLayer : Canvas
 
     private static Canvas Create(double w, double h, int kind, bool animate, MarkerStyle style, bool labels)
     {
-        bool secondary = kind == 0, key = kind == 2;
+        bool secondary = kind == 0, key = kind == 2, advice = kind == 3;
         var color = (Color)ColorConverter.ConvertFromString(style.Color);
         var main = new SolidColorBrush(color);
         // TODO(design): 确认提亮按通道向白色混合 35%，字色按通道保留 14%。
@@ -203,7 +205,7 @@ public sealed class ShopMarkerLayer : Canvas
             });
         content.Children.Add(new TextBlock
         {
-            Text = secondary ? "可抓" : key ? "关键" : "追踪", Foreground = secondary ? main : dark,
+            Text = advice ? "AI 建议" : secondary ? "可抓" : key ? "关键" : "追踪", Foreground = secondary ? main : dark,
             FontFamily = new FontFamily("Microsoft YaHei UI"), FontSize = .08 * w,
             FontWeight = secondary ? FontWeights.SemiBold : FontWeights.Bold
         });

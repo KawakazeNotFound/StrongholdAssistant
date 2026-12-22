@@ -17,6 +17,8 @@ public sealed partial class HostApi
     private readonly LineupStore _lineups;
     private readonly Dictionary<string, string> _ids;
     private readonly Dictionary<string, string> _names;
+    private readonly Dictionary<string, string> _operatorCharIds;
+    private string _dataDirectory = "";
     private readonly List<Operator> _operators;
     private readonly HashSet<string> _equipmentNames;
     private readonly List<CovenantInfo> _covenants;
@@ -49,6 +51,9 @@ public sealed partial class HostApi
         _operators = operators;
         _covenants = covenants;
         Catalog = catalog;
+        _operatorCharIds = catalog.GetProperty("operators").EnumerateArray()
+            .Where(o => o.TryGetProperty("name", out _) && o.TryGetProperty("charId", out var c) && c.ValueKind == JsonValueKind.String)
+            .ToDictionary(o => o.GetProperty("name").GetString()!, o => o.GetProperty("charId").GetString()!, StringComparer.Ordinal);
         _equipmentNames = catalog.GetProperty("equipment").EnumerateArray()
             .Select(e => e.GetProperty("name").GetString()!).ToHashSet();
         Match = new("none", null, covenants.Select(c => new CovenantState(ids[c.Name], false) { SelectionSource = null }).ToArray(), [], null, []);
@@ -141,10 +146,12 @@ public sealed partial class HostApi
                 if (extra[category]![entry![category == "bosses" ? "id" : "name"]!.GetValue<string>()] is JsonObject fields)
                     foreach (var field in fields) entry[field.Key] = field.Value?.DeepClone();
         var api = new HostApi(userDirectory, ids, operators, covenants, JsonSerializer.SerializeToElement(merged, JsonOptions));
+        api._dataDirectory = Path.GetFullPath(dataDirectory);
         api._gameDataVersion = store.StrategySeason?.Replace('/', '@');
         api._openingStrategies = strategies;
         api._adaptModel = new(() => LoadAdaptModel(dataDirectory));
         api._shopPolicy = new(() => new ShopPolicy(Path.Combine(dataDirectory, "models", "garrison-sp3"), api.Catalog, strategies));
+        api._alphaArkPolicy = new AlphaArkShopPolicy();
         api._strategyModel = new(() => LoadStrategyModel(Path.Combine(dataDirectory, "decision", "strategy.json")));
         api._multiStrategyModel = new(() => LoadStrategyModel(Path.Combine(dataDirectory, "decision", "strategy-multi.json")));
         using var roundIncome = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(dataDirectory, "round_income.json")));
@@ -499,6 +506,7 @@ public sealed partial class HostApi
             case "setRosterOperator": return SetRosterOperator(Read<string>(0), args[1]);
             case "catalog": return Catalog;
             case "settings": return Settings;
+            case "getShopAdviceEngines": return GetShopAdviceEngines();
             case "listFonts": return ListFonts();
             case "saveSettings": SaveSettings(Read<SettingsDto>(0)); return null;
             case "appInfo": return AppInfo();

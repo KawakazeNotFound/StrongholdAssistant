@@ -57,6 +57,8 @@ public sealed record SettingsDto(string GameTheme, bool ShopMarkers, bool AutoCh
     public string PlacementGoal { get; init; } = "balanced";
     public bool Collect { get; init; }
     public bool ShopAdvice { get; init; }
+    public string ShopAdviceEngine { get; init; } = "garrison-sp3";
+    public string AlphaArkModelsDir { get; init; } = "";
     public bool FieldAuto { get; init; }
     public ControlSettings Control { get; init; } = new();
     public string FieldHotkey { get; init; } = "Alt+F";
@@ -159,6 +161,10 @@ public sealed record Connection(string State,
     public string? Capture { get; init; }
 }
 public sealed record EmulatorInstance(string Kind, string Serial, string Name);
+public sealed record ShopAdviceEngineStatus(string Id, string Label, bool Available,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Version = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Directory = null);
 public sealed record ScanStatus(bool Busy,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Message = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? Ok = null);

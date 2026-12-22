@@ -20,11 +20,14 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
     private int _emptyReadings;
     private byte[]? _lastNameInput;
     private IReadOnlyList<OcrTextResult> _lastNameTexts = [];
+    private double? _confirmedUiScale;
+    private (int Width, int Height) _confirmedSize;
     internal void InvalidateNames() => _lastNameInput = null;
     public bool ReadPrices { get; set; }
     public int[] EmptySlots { get; private set; } = [];
     internal bool NeedsEmptyConfirmation => _emptyReadings == 1;
     private readonly string[] _names = catalogNames.OrderByDescending(n => n.Length).ToArray();
+    private readonly CardNameMatcher _matcher = new(catalogNames);
     private volatile GameShopTheme _theme = GameShopTheme.Terminal;
     public GameShopTheme Theme { get => _theme; set => _theme = value; }
     public bool HasVisibleCards { get; private set; }
@@ -91,9 +94,22 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         }
         var workingImage = enlarged ?? source;
         double k = GameUiScale.Shop(workingImage);
-        UiScale = k;
         double scale = Math.Min(width / 1920.0, height / 1080.0);
-        HasVisibleCards = ShopLayout.HasCards(workingImage, k, theme);
+        bool hasCards = ShopLayout.HasCards(workingImage, k, theme);
+        if (!hasCards && _confirmedUiScale is double prevK && _confirmedSize == (width, height)
+            && ShopLayout.HasCards(workingImage, prevK, theme))
+        {
+            AppLogger.Info("Shop", $"UI 缩放回退: 测得={k:F3} -> 已确认={prevK:F3}");
+            k = prevK;
+            hasCards = true;
+        }
+        else if (hasCards)
+        {
+            _confirmedUiScale = k;
+            _confirmedSize = (width, height);
+        }
+        UiScale = k;
+        HasVisibleCards = hasCards;
         int ShopY(double y) => (int)Math.Round(height - (1080 - y) * scale * k);
         int ShopX(double offset) => (int)Math.Round(width - (960 - offset) * scale * k);
         int Size(double size) => (int)Math.Round(size * scale * k);
@@ -104,6 +120,98 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         int canvasTop = height * 3 / 4;
         int nameTop = ShopY(theme == GameShopTheme.Terminal ? 1018 : 1006);
         int nameHeight = Size(theme == GameShopTheme.Terminal ? 26 : 30);
+        // 卡片向右对齐。灰色升级栏上方是亮面板，下方是深灰按钮，这一栏及左侧都没有卡名。
+        bool UpgradePanel(int slot)
+        {
+            int x = ShopX(slot * 220 - 500);
+            if (x < 0 || x >= width) return false;
+            bool Gray(int y, int low, int high)
+            {
+                int py = ShopY(y);
+                if (py < 0 || py >= height) return false;
+                var c = workingImage.GetPixel(x, py);
+                return c.R >= low && c.R <= high && Math.Abs(c.R - c.G) <= 5 && Math.Abs(c.B - c.G) <= 5;
+            }
+            return Gray(880, 175, 250) && Gray(950, 175, 250) && Gray(980, 60, 100) && Gray(1025, 92, 122);
+        }
+        // 售出槽的名字带接近纯黑。只有整片采样都很暗时才省略单行识别。
+        bool IsSlotNameDark(int left)
+        {
+            int inset = Size(32);
+            for (int y = Math.Max(0, nameTop); y < Math.Min(height, nameTop + nameHeight); y += Math.Max(1, Size(4)))
+            for (int x = Math.Max(0, left + inset); x < Math.Min(width, left + inset + Size(140)); x += Math.Max(1, Size(4)))
+            {
+                var c = workingImage.GetPixel(x, y);
+                if (Math.Max(c.R, Math.Max(c.G, c.B)) > 48) return false;
+            }
+            return true;
+        }
+        List<ShopItem> items = [];
+        IReadOnlyList<OcrTextResult> texts = [];
+        bool fastMatched = false;
+        if (theme == GameShopTheme.Terminal && HasVisibleCards && enlarged is null)
+        {
+            int controlLeft = Math.Clamp(ShopX(762), 0, width);
+            int controlTop = Math.Clamp(ShopY(1000), 0, height);
+            int controlW = Math.Clamp(Size(136), 0, width - controlLeft);
+            int controlH = Math.Clamp(Size(54), 0, height - controlTop);
+            if (controlW > 0 && controlH > 0)
+            {
+                var controlLines = await engine.RecognizeLineAsync(screenshot, controlLeft, controlTop, controlW, controlH);
+                if (controlLines.Any(t => t.Text.Contains("收起", StringComparison.Ordinal)))
+                {
+                    var fastItems = new List<ShopItem>();
+                    bool fastIncomplete = false;
+                    int inset = Size(32);
+                    for (int slot = 5; slot >= 0; slot--)
+                    {
+                        if (UpgradePanel(slot)) break;
+                        int left = ShopX(slot * 220 - 600);
+                        if (IsSlotNameDark(left)) continue;
+                        int boxX = Math.Clamp(left + inset, 0, width);
+                        int boxY = Math.Clamp(nameTop, 0, height);
+                        int boxW = Math.Clamp(Size(180), 0, width - boxX);
+                        int boxH = Math.Clamp(nameHeight, 0, height - boxY);
+                        if (boxW == 0 || boxH == 0)
+                        {
+                            if (ShopLayout.HasCard(workingImage, k, theme, slot)) { fastIncomplete = true; break; }
+                            continue;
+                        }
+                        var lineResults = await engine.RecognizeLineAsync(screenshot, boxX, boxY, boxW, boxH);
+                        string? matched = _matcher.MatchSingleSlot(string.Concat(lineResults.Select(t => t.Text)));
+                        if (matched is null)
+                        {
+                            using var enhancedCrop = RenderTerminalEnhancedCrop(workingImage, boxX, boxY, boxW, boxH);
+                            using var enhancedBytes = new MemoryStream();
+                            enhancedCrop.Save(enhancedBytes, ImageFormat.Bmp);
+                            var enhancedResults = await engine.RecognizeLineAsync(
+                                enhancedBytes.ToArray(), 0, 0, enhancedCrop.Width, enhancedCrop.Height);
+                            matched = _matcher.MatchSingleSlot(string.Concat(enhancedResults.Select(t => t.Text)));
+                        }
+                        if (matched is not null)
+                        {
+                            fastItems.Add(new ShopItem
+                            {
+                                Name = matched,
+                                OcrRegion = ((double)boxX / width, (double)boxY / height, (double)boxW / width, (double)boxH / height),
+                            });
+                        }
+                        else if (ShopLayout.HasCard(workingImage, k, theme, slot))
+                        {
+                            fastIncomplete = true;
+                            break;
+                        }
+                    }
+                    if (!fastIncomplete && fastItems.Count > 0)
+                    {
+                        items = fastItems.OrderBy(i => i.OcrRegion.X).ToList();
+                        fastMatched = true;
+                    }
+                }
+            }
+        }
+        if (!fastMatched)
+        {
         // Keep vertical padding: a very wide, 50px-high input makes PaddleOCR's
         // detector resize away the frozen text strokes.
         using var strip = new Bitmap(width * 2, (height - canvasTop) * 2, PixelFormat.Format32bppArgb);
@@ -169,7 +277,7 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
             _lastNameInput = ocrInput;
             _lastNameTexts = nameTexts;
         }
-        var texts = nameTexts
+        texts = nameTexts
             .Where(t => t.Text.Trim() is not [< (char)128] || t.Box.W <= t.Box.H * 2).ToList();
         bool opened = texts.Any(t => t.Text.Contains("收起", StringComparison.Ordinal) && t.Box.X + t.Box.W > width * 1.6);
         if (!opened && theme == GameShopTheme.Closure && SmallHudText.NeedsEnlargement(source.Width, source.Height))
@@ -181,13 +289,15 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         }
         if (!opened)
         {
+            if (!HasVisibleCards && _confirmedUiScale is double closedK && _confirmedSize == (width, height))
+                UiScale = closedK;
             // 没找到「收起」时商店未打开，属于正常画面，不上报识别失败。
             _emptyReadings = 0;
             return [];
         }
         var originalTexts = texts.Where(t => t.Box.Y + t.Box.H / 2.0 >= height * 300 / 1080.0
             || t.Text.Contains("收起", StringComparison.Ordinal)).ToList();
-        var items = MatchNames(originalTexts, width, height, canvasTop, _names).ToList();
+        items = MatchNames(originalTexts, width, height, canvasTop, _names).ToList();
         var enhancedTexts = texts.Where(t => t.Box.Y + t.Box.H / 2.0 < height * 300 / 1080.0)
             .Select(t => new OcrTextResult(t.Text, (t.Box.X,
                 t.Box.Y + (nameTop - canvasTop) * 2
@@ -230,17 +340,6 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         {
             // Freezing can hide the entire word from the detector. Precisely read
             // the missing card's name line instead of guessing from a partial name.
-            // 卡片向右对齐。灰色升级栏上方是亮面板，下方是深灰按钮，这一栏及左侧都没有卡名。
-            bool UpgradePanel(int slot)
-            {
-                int x = ShopX(slot * 220 - 500);
-                bool Gray(int y, int low, int high)
-                {
-                    var c = workingImage.GetPixel(x, ShopY(y));
-                    return c.R >= low && c.R <= high && Math.Abs(c.R - c.G) <= 5 && Math.Abs(c.B - c.G) <= 5;
-                }
-                return Gray(880, 175, 250) && Gray(950, 175, 250) && Gray(980, 60, 100) && Gray(1025, 92, 122);
-            }
             for (int slot = 5; slot >= 0; slot--)
             {
                 if (UpgradePanel(slot)) break;
@@ -250,15 +349,7 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
                     && (i.OcrRegion.X + i.OcrRegion.Width / 2) * width < left + slotWidth))
                     continue;
                 int inset = Size(32);
-                // 售出槽的名字带接近纯黑。只有整片采样都很暗时才省略两次单行识别。
-                bool dark = true;
-                for (int y = nameTop; dark && y < nameTop + nameHeight; y += Math.Max(1, Size(4)))
-                for (int x = Math.Max(0, left + inset); x < Math.Min(width, left + inset + Size(140)); x += Math.Max(1, Size(4)))
-                {
-                    var c = workingImage.GetPixel(x, y);
-                    if (Math.Max(c.R, Math.Max(c.G, c.B)) > 48) { dark = false; break; }
-                }
-                if (dark) continue;
+                if (IsSlotNameDark(left)) continue;
                 // The wide crop retains long names; the narrow crop removes
                 // snowflake texture to the right of short, dim names.
                 foreach (int lineWidthPx in new[] { 180, 110 })
@@ -278,12 +369,18 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
                 }
             }
         }
+        }
         _emptyReadings = HasVisibleCards && items.Count == 0 ? Math.Min(2, _emptyReadings + 1) : 0;
         if (_emptyReadings >= 2) Failure = $"商店卡片的名字没读出来。\n{OcrSummary(texts)}";
         AppLogger.Info("Shop", $"UI 缩放={k:F3}; 可见卡片={HasVisibleCards}; 识别名称={string.Join('|', items.Select(i => i.Name))}");
         AllItems = ShopLayout.Snap(items, width, height, k, theme);
         // 卡片少时长边检测会漏掉整个商店；已读到收起控件和槽内名称也能确认展开。
         HasVisibleCards |= AllItems.Count > 0;
+        if (!HasVisibleCards && AllItems.Count == 0 && _confirmedUiScale is double soldOutK && _confirmedSize == (width, height))
+        {
+            k = soldOutK;
+            UiScale = soldOutK;
+        }
         // 本分支已经确认“收起”控件；全买空仍是展开的商店。
         EmptySlots = Enumerable.Range(0, 6).Where(slot => AllItems.All(i => i.SlotIndex != slot)
             && !ShopLayout.HasCard(workingImage, k, theme, slot)).ToArray();
@@ -300,16 +397,42 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
                     var region = Rectangle.Intersect(new(0, 0, source.Width, source.Height),
                         new(center - (int)(45 * priceScale), source.Height - (int)(313 * screenScale),
                             (int)(150 * priceScale), (int)(92 * screenScale)));
-                    card.Price = await ShopBadge.ReadAsync(engine, source, region, money: false) ?? 0;
+                    if (await ShopBadge.ReadAsync(engine, source, region, money: false) is int closurePrice && closurePrice is >= 0 and < 100)
+                    {
+                        card.Price = closurePrice;
+                        card.PriceKnown = true;
+                    }
                     continue;
                 }
                 var price = await engine.RecognizeLineAsync(screenshot, center - (int)(13 * priceScale),
                     (int)(source.Height - 273 * priceScale), (int)(26 * priceScale), (int)(38 * priceScale));
-                if (int.TryParse(string.Concat(price.Select(t => t.Text)), out int amount) && amount is > 0 and < 100)
+                if (int.TryParse(string.Concat(price.Select(t => t.Text)), out int amount) && amount is >= 0 and < 100)
+                {
                     card.Price = amount;
+                    card.PriceKnown = true;
+                }
             }
         }
         return AllItems.Where(i => trackedNames.Contains(i.Name)).ToArray();
+    }
+
+    private static Bitmap RenderTerminalEnhancedCrop(Bitmap source, int boxX, int boxY, int boxW, int boxH)
+    {
+        var enhanced = new Bitmap(boxW * 2, boxH * 2, PixelFormat.Format32bppArgb);
+        using var graphics = Graphics.FromImage(enhanced);
+        graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+        graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+        graphics.Clear(Color.Black);
+        using var attributes = new ImageAttributes();
+        attributes.SetColorMatrix(new ColorMatrix([
+            [5, 5, 5, 0, 0],
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0],
+            [0, 0, 0, 1, 0],
+            [-1.3f, -1.3f, -1.3f, 0, 1]]));
+        graphics.DrawImage(source, new Rectangle(0, 0, enhanced.Width, enhanced.Height),
+            boxX, boxY, boxW, boxH, GraphicsUnit.Pixel, attributes);
+        return enhanced;
     }
 
     private static string OcrSummary(IReadOnlyList<OcrTextResult> texts)
@@ -334,15 +457,14 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
         var occurrences = new Dictionary<string, int>();
         foreach (var text in texts.OrderBy(t => t.Box.X))
         {
-            var value = text.Text.Replace(" ", "").Replace("傑", "杰").Replace("奧", "奥")
-                .Replace("卫成推荐信", "卫戍推荐信").Replace("野繫", "野鬃")
-                .Replace("野紫", "野鬃").Replace("云边", "云迹");
+            var value = CardNameMatcher.Normalize(text.Text);
             // Resolve against the whole catalogue before filtering tracking. Otherwise
             // tracking 维式重锤 would also match an untracked 终极维式重锤.
             var matches = new List<(string Name, int Start, int Length)>();
             foreach (var name in _names)
             {
-                var candidate = name.Replace(" ", "");
+                var candidate = CardNameMatcher.Normalize(name);
+                if (candidate.Length == 0) continue;
                 int start = value.IndexOf(candidate, StringComparison.Ordinal);
                 while (start >= 0)
                 {
@@ -352,6 +474,9 @@ public sealed class ShopReader(IOcrEngine engine, IReadOnlyList<string> catalogN
                     start = value.IndexOf(candidate, start + candidate.Length, StringComparison.Ordinal);
                 }
             }
+            if (matches.Count == 0 && text.Box.W <= width * 0.30
+                && _matcher.MatchSingleSlot(text.Text) is string fuzzyName)
+                matches.Add((fuzzyName, 0, value.Length));
 
             // Wide images can merge neighbouring labels (or 鸿雪 + 收起). Split
             // their OCR bounds by character span instead of discarding a slot.

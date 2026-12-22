@@ -35,12 +35,16 @@ public sealed partial class HostApi
     private RestReading? _previousShop;
     private readonly ShopStateStabilizer _turnShop = new();
     private int? _battleRound;
+    private long _shopStateVersion;
+    private string? _lastObservedShopStateSig;
     private TaskCompletionSource _turnChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    private void SetPhase(string phase, int? round = null, object? options = null, CollectedResult? result = null, bool shopTransition = false)
+    private void SetPhase(string phase, int? round = null, object? options = null, CollectedResult? result = null, bool shopTransition = false, bool clearAdvice = true)
     {
+        bool clearAdapt = false;
         lock (_fieldGate)
         {
+            clearAdapt = _phase == "adapt" && phase is "rest" or "battle" or "over" && Match.AdaptAdvice is not null;
             if (phase != "rest") _previousShop = null;
             if (phase != "unknown" && phase != "rest") _turnShop.Reset();
             if (phase == "battle") _battleRound = round;
@@ -69,8 +73,19 @@ public sealed partial class HostApi
                 ReachedRound = result.ReachedRound ?? priorResult?.ReachedRound
             };
             _phase = phase;
-            if (phase != "rest") LeaveAdviceShop(!shopTransition);
+            if (phase != "rest") LeaveAdviceShop(!shopTransition, clearAdvice);
             _options = options;
+        }
+        if (clearAdapt)
+        {
+            lock (_historyGate)
+            {
+                if (Match.AdaptAdvice is not null)
+                {
+                    Match = Match with { AdaptAdvice = null };
+                    Changed?.Invoke("match", Match);
+                }
+            }
         }
     }
 
@@ -109,17 +124,36 @@ public sealed partial class HostApi
         }
     }
 
+    public Func<bool>? PromoBannerVisible { get; set; }
+
     internal async Task ObserveBoardTurn(byte[] frame, DateTimeOffset at, EconomyReading? economy, bool main, bool visible, IReadOnlyList<ShopItem> shop)
     {
         var cards = visible ? shop.Where(c => c.SlotIndex is >= 0 and <= 5 && c.Name.Length > 0)
-            .OrderBy(c => c.SlotIndex).Select(c => (c.SlotIndex, c.Name, c.Price)).ToArray() : [];
+            .OrderBy(c => c.SlotIndex).Select(c => (c.SlotIndex, c.Name, c.Price, PriceKnown: c.PriceKnown || c.Price > 0)).ToArray() : [];
+        bool promoBanner = PromoBannerVisible?.Invoke() == true;
+        bool isPromoOffer = visible && cards.Length is >= 1 and <= 3 && (promoBanner || cards.All(c => c.PriceKnown && c.Price == 0));
         var rest = main && economy is { IsRest: true }
-            ? new RestReading(economy, cards, visible ? _shopReader?.EmptySlots ?? [] : []) : null;
+            ? new RestReading(economy, cards, visible ? _shopReader?.EmptySlots ?? [] : [], isPromoOffer) : null;
         bool stable;
         lock (_fieldGate)
         {
             // 截图可能早于刚结束的动作，不能用迟到的旧帧恢复已购卡或原格。
             if (at < _actionsAppliedAt) return;
+            bool alphaArk = AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine);
+            // 用户正在点击/拖拽干员或查看干员详情（economy.IsRest == true && !main）：
+            // 冻结当前 _matchRest、建议和推荐摆法，不清空也不推进 _shopStateVersion。
+            if (alphaArk && AdviceMode && economy is { IsRest: true } && !main
+                && (_matchRest?.Economy.Round is null || economy.Round is null || economy.Round == _matchRest.Economy.Round))
+            {
+                if (_phase == "rest") SetPhase("unknown", shopTransition: true, clearAdvice: false);
+                return;
+            }
+            string obsSig = $"{rest?.Economy.Round}|{rest?.Economy.Money}|{string.Join(",", cards.Select(c => $"{c.SlotIndex}:{c.Name}"))}";
+            if (!string.Equals(obsSig, _lastObservedShopStateSig, StringComparison.Ordinal))
+            {
+                _lastObservedShopStateSig = obsSig;
+                Interlocked.Increment(ref _shopStateVersion);
+            }
             if (_priorAdviceMode != null && _priorAdviceMode != Match.Mode?.Id
                 || rest?.Economy.Round < _countedRound || rest?.Economy.Round < _adviceHp?.Round)
                 ResetShopHistory();
@@ -139,16 +173,30 @@ public sealed partial class HostApi
                 && previous.Cards.SequenceEqual(cards) && cards.Length + rest.Empty.Length == 6;
             bool completeFrame = visible && rest.Cards.Length + rest.Empty.Length == 6 && rest.Economy.Money.HasValue
                 && rest.Economy.Level.HasValue && rest.Economy.Frozen.HasValue && rest.Economy.RefreshCost.HasValue;
+            bool alphaArkShopOpen = visible || rest.Empty.Length > 0
+                || (rest.Economy.Level.HasValue && rest.Economy.Money.HasValue);
+            bool alphaArkCompleteFrame = alphaArkShopOpen && rest.Economy.Round.HasValue
+                && rest.Economy.Money.HasValue && rest.Economy.Level.HasValue;
+            if (alphaArk && AdviceMode)
+                Volatile.Write(ref _alphaArkShopCurrentlyOpen, alphaArkShopOpen);
             if (completeFrame && AdviceMode && _phase == "battle" && _battleRound == round - 1)
                 _openingShopFrame = rest;
             if (_openingShopFrame != null && !SameShopFrame(_openingShopFrame, rest)) _openingShopFrame = null;
-            if (!stable) SetPhase("unknown", shopTransition: completeFrame);
-            else if (!completeFrame) LeaveAdviceShop();
+            if (!stable) SetPhase("unknown", shopTransition: completeFrame || (alphaArk && AdviceMode), clearAdvice: !(alphaArk && AdviceMode));
+            else if (!completeFrame && !(alphaArk && alphaArkCompleteFrame)) LeaveAdviceShop(interrupted: true, clearMessage: !(alphaArk && AdviceMode));
             if (completeFrame && _pendingShopFrame != null && !SameShopFrame(_pendingShopFrame, rest))
                 _roundActionsComplete = false;
             _shopEconomyStable = completeFrame && stable && _priorAdviceMode == Match.Mode?.Id && previous != null
                 && ReferenceEquals(_priorAdviceRest, previous) && SameShopFrame(previous, rest);
-            if (!_shopEconomyStable) ClearShopAdvice();
+            bool alphaArkModeReady = _priorAdviceMode == Match.Mode?.Id || _priorAdviceMode == null;
+            bool allCardsPriced = rest.Cards.All(c => c.PriceKnown);
+            bool alphaArkSingleFrameReady = alphaArkCompleteFrame && allCardsPriced && alphaArkModeReady;
+            _alphaArkShopStable = alphaArkCompleteFrame && (
+                alphaArkSingleFrameReady
+                || (visible && stabilized.Count == cards.Length
+                    && _priorAdviceMode == Match.Mode?.Id && previous != null
+                    && ReferenceEquals(_priorAdviceRest, previous) && SameAlphaArkShopFrame(previous, rest)));
+            if (!_shopEconomyStable && !(alphaArk && AdviceMode)) ClearShopAdvice();
             if (completeFrame && !_shopEconomyStable) _pendingShopFrame = rest;
             _priorAdviceRest = rest;
             _priorAdviceMode = Match.Mode?.Id;

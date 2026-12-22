@@ -4,9 +4,10 @@ using System.Text.Json;
 
 namespace StrongholdAssistant.Host;
 
-public sealed record AdaptCard(int Index, string? Id, string? Name, string? Desc, double? ClearRate, double? ReachedRound, int? Rank);
+public sealed record AdaptCard(int Index, string? Id, string? Name, string? Desc, double? ClearRate, double? ReachedRound, int? Rank,
+    double? Logit = null, double? Share = null);
 public sealed record AdaptAdvice(string Status, string? Reason, int Round, string? Family, string Basis,
-    AdaptCard[] Cards, string[] Assumptions);
+    AdaptCard[] Cards, string[] Assumptions, string? Engine = null);
 
 public sealed partial class HostApi
 {
@@ -22,15 +23,49 @@ public sealed partial class HostApi
         if (Match.Mode == null && page.Cards.Length == 6 && page.Cards.Skip(3).All(c => c == null))
             turnPage = await _adaptReader.ReadAsync(frame, width, height, true) ?? page;
         var money = await _collectionHud!.ReadCoveredMoney(frame, Theme(Settings.GameTheme));
+        MatchState? stateForAdvice = null;
+        int? roundForAdvice = null;
+        AdaptAdvice? immediateAdvice = null;
         lock (_historyGate)
         {
             if (generation != _matchReadingGeneration || previous != (_observedRound ?? Match.Economy?.Round)) return true;
             CoverMatchHud(previous + 1, money);
-            SetPhase("adapt", previous + 1, new { adapt = turnPage.Cards.Take(3).Select((c, index) =>
+            SetPhase("adapt", previous + 1, new { adapt = turnPage.Cards.Select((c, index) =>
                 new { index, id = c?.Id, name = c?.Name, desc = c?.Desc }).ToArray() });
             // 若直接在机变页启动，等休整 HUD 确认回合后再发布。
-            if (previous == null) _pendingAdapt = page;
-            else PublishAdaptAdvice(BuildAdaptAdvice(GetMatchState(), page, previous.Value + 1));
+            if (previous == null)
+            {
+                _pendingAdapt = turnPage;
+                if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                {
+                    string engine = Settings.ShopAdviceEngine;
+                    string basis = AlphaArkRuntime.GetDescriptor(engine)?.Label ?? engine;
+                    var emptyCards = turnPage.Cards.Select((c, i) => new AdaptCard(i, c?.Id, c?.Name, c?.Desc, null, null, null)).ToArray();
+                    immediateAdvice = new("unavailable", "尚未读到当前回合，进一次休整画面后即可推荐", 0, turnPage.Family, basis, emptyCards, [], Engine: engine);
+                }
+            }
+            else
+            {
+                stateForAdvice = GetMatchState();
+                roundForAdvice = previous.Value + 1;
+            }
+        }
+        if (immediateAdvice is not null)
+        {
+            lock (_historyGate)
+            {
+                if (generation == _matchReadingGeneration && previous == (_observedRound ?? Match.Economy?.Round))
+                    PublishAdaptAdvice(immediateAdvice);
+            }
+        }
+        else if (stateForAdvice is not null && roundForAdvice is int round)
+        {
+            var advice = BuildAdaptAdvice(stateForAdvice, turnPage, round);
+            lock (_historyGate)
+            {
+                if (generation == _matchReadingGeneration && previous == (_observedRound ?? Match.Economy?.Round))
+                    PublishAdaptAdvice(advice);
+            }
         }
         return true;
     }
@@ -47,6 +82,27 @@ public sealed partial class HostApi
 
     internal AdaptAdvice BuildAdaptAdvice(MatchState s, AdaptReading page, int round)
     {
+        if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+        {
+            string engine = Settings.ShopAdviceEngine;
+            string modelsDir = Settings.AlphaArkModelsDir;
+            var context = new ShopContext(
+                _shopInitialHp,
+                null,
+                null,
+                _shopActions,
+                _shopBuys,
+                _shopRefreshes,
+                s.Units.Value?.Count(u => u.Zone.Value == "board") + _matchRest?.Economy.RemainingDeploy,
+                EquipmentSlot: _equipmentSlot,
+                RoundActionsComplete: _roundActionsComplete,
+                Sells: _shopSells,
+                FreeRefreshCount: _matchRest?.Economy.FreeRefreshCount);
+            lock (_shopModelGate)
+            {
+                return _alphaArkPolicy.PredictCards(engine, modelsDir, s, context, page, round, _names);
+            }
+        }
         string? mode = s.ModeId.Value;
         int[] levels = mode switch {
             "mode_multi_funny" => [1,2,3,4], "mode_multi_normal" => [5,6,7,8],

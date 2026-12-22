@@ -100,3 +100,4 @@ their respective owners; the software license does not relicense these assets.
 Data and image source references are retained in data/fetch_spdatabase.py.
 This project is not affiliated with or endorsed by Hypergryph / 鹰角网络.
 单人规程商店策略使用 CarlosDJY 的 garrison-rl sp3 模型（v0.1），经作者授权集成。https://github.com/CarlosDJY/garrison-rl
+全模式商店建议可选集成外部 AlphaArk（alphaark_cpu.exe）引擎（含 alphaark_alldiy / alphaark_bloodwolf / alphaark 变体），引擎与模型文件须按各自许可证单独提供，不包含于本仓库源码中。

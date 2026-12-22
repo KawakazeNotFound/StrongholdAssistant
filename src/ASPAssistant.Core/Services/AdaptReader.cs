@@ -17,21 +17,31 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             e.GetProperty("text").GetString()!, e.GetProperty("grade").Deserialize<int?>() ?? Math.Clamp(e.GetProperty("coin").GetInt32(), 1, 3),
             e.GetProperty("enemyName").GetString())).ToArray();
 
+    private static readonly (string Text, string Family)[] TitleFamilies =
+        [("悬赏决策", "bounty"), ("道具补给", "supply"), ("机密商店", "shop"), ("战术决策", "tactic")];
+
     public static bool TitleVisible(System.Drawing.Bitmap frame)
     {
         double s = Math.Min(frame.Width / 1920d, frame.Height / 1080d);
         int count = 0, dark = 0;
-        for (int y = 48; y < 98; y += 8)
-            for (int x = 248; x < 463; x += 10)
+        for (int y = 42; y < 118; y += 8)
+            for (int x = 220; x < 560; x += 10)
             {
-                var p = frame.GetPixel((int)(x*s), (int)(y*s));
-                if (p.G > 125 && p.B > 125 && p.G - p.R > 9) count++;
+                var p = frame.GetPixel((int)(x * s), (int)(y * s));
+                // Closure 标题为亮青色 (RGB ~7,209,255)，Terminal 标题为亮薄荷青 (RGB ~27,255,191)。
+                if (p.G > 125 && p.B > 80 && p.G - p.R > 40) count++;
                 if (p.G < 65 && p.R < 65 && p.B < 65) dark++;
             }
-        return count >= 10 && dark >= 25;
+        return count >= 18 && dark >= 55;
     }
 
     private static string Series(string name) => name.TrimEnd('I', '!', '1', '|');
+
+    // 档位的细竖线常丢笔；通用悬赏按系列名匹配，再由正文敌名消歧。
+    private static bool MatchesCardName(string family, string readName, string catalogName) =>
+        family == "bounty" && readName.StartsWith("悬赏", StringComparison.Ordinal)
+            ? Series(Normalize(catalogName)) == Series(readName)
+            : Normalize(catalogName) == readName;
 
     private static string Normalize(string s) => string.Concat(s.Normalize(NormalizationForm.FormKC)
         .Where(c => !char.IsWhiteSpace(c))).Replace("“", "").Replace("”", "").Replace("\"", "")
@@ -47,11 +57,26 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             return Normalize(string.Concat(lines.OrderBy(l => l.Box.Y / (int)Math.Max(1, 12*scale))
                 .ThenBy(l => l.Box.X).Select(l => l.Text)));
         }
-        var header = await ocr.RecognizeRegionAsync(frame, (int)(210*scale), (int)(25*scale),
-            (int)(365*scale), (int)(85*scale));
-        var title = header.OrderBy(l => l.Box.X).FirstOrDefault();
-        string? family = Normalize(title?.Text ?? "") switch {
-            "悬赏决策" => "bounty", "道具补给" => "supply", "机密商店" => "shop", "战术决策" => "tactic", _ => null };
+        var header = await ocr.RecognizeRegionAsync(frame, (int)(195*scale), (int)(20*scale),
+            (int)(420*scale), (int)(108*scale));
+        var ordered = header.OrderBy(l => l.Box.X).ToArray();
+        OcrTextResult? title = null;
+        string? family = null;
+        foreach (var line in ordered)
+        {
+            string norm = Normalize(line.Text);
+            var exact = TitleFamilies.FirstOrDefault(t => norm == t.Text);
+            if (exact.Family is not null) { title = line; family = exact.Family; break; }
+        }
+        if (family is null)
+        {
+            foreach (var line in ordered)
+            {
+                string norm = Normalize(line.Text);
+                var contained = TitleFamilies.FirstOrDefault(t => norm.Contains(t.Text, StringComparison.Ordinal));
+                if (contained.Family is not null) { title = line; family = contained.Family; break; }
+            }
+        }
         if (family is null) return null;
         var cards = new AdaptChoice?[solo ? 3 : 6];
         var pool = family switch { "bounty" => _bounties, "tactic" => tactics, _ => _items };
@@ -73,7 +98,7 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
                 {
                     string name = Normalize(line.Text);
                     // 效果正文会引用其他装备；牌名字号更大，忽略正文小字。
-                    if (line.Box.H >= 27*scale && pool.Any(c => Normalize(c.Name) == name))
+                    if (line.Box.H >= 27*scale && pool.Any(c => MatchesCardName(family, name, c.Name)))
                         anchors.Add((col, (int)((line.Box.Y + line.Box.H/2)/scale)));
                 }
             }
@@ -88,10 +113,7 @@ public sealed class AdaptReader(IOcrEngine ocr, JsonElement catalog, AdaptChoice
             int nameX = X(476 + dx);
             int y = family == "bounty" ? 195 : 213;
             string name = await Read(nameX, y + dy, X(719 + dx) - nameX, 303 - y);
-            // 档位的细竖线常丢笔；通用悬赏要求系列及效果里的敌名同时命中。
-            bool generic = family == "bounty" && name.StartsWith("悬赏");
-            var matches = pool.Where(c =>
-                generic ? Series(Normalize(c.Name)) == Series(name) : Normalize(c.Name) == name).ToArray();
+            var matches = pool.Where(c => MatchesCardName(family, name, c.Name)).ToArray();
             if (family == "bounty" && matches.Length > 0)
             {
                 // 同名、同档悬赏可以指向不同敌人，用效果文字核对具体目标。

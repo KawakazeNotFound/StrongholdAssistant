@@ -391,8 +391,13 @@ export interface AdaptAdvice {
     reachedRound: number | null
     /** 1 起；认不出的卡为 null */
     rank: number | null
+    /** AlphaArk 引擎返回的原始 logit 与 softmax 占比 */
+    logit?: number | null
+    share?: number | null
   }[]
   assumptions: string[]
+  /** 使用的推荐引擎 id（如 alphaark_alldiy）；缺省表示上游 adapt.json */
+  engine?: string | null
 }
 
 /**
@@ -787,7 +792,24 @@ export type UiSkin = 'follow' | SkinId
 /** 拖边改大小的边或角：上下左右、左上右上左下右下 */
 export type ResizeEdge = 'n' | 's' | 'w' | 'e' | 'nw' | 'ne' | 'sw' | 'se'
 
-/** 单人规程普通商店的建议。stateRevision 单调递增，unavailable 清除上一条。 */
+export type ShopAdviceEngineId = 'garrison-sp3' | 'alphaark_alldiy' | 'alphaark_bloodwolf' | 'alphaark'
+
+export interface ShopAdviceEngineStatus {
+  id: ShopAdviceEngineId
+  label: string
+  available: boolean
+  version?: string
+  reason?: string
+  directory?: string
+}
+
+export interface ShopAdviceCandidate {
+  kind: string
+  label: string
+  share: number
+}
+
+/** 商店建议（支持 garrison-sp3 单人规程与 AlphaArk 全模式）。stateRevision 单调递增，unavailable 清除上一条。 */
 export interface ShopAdvice {
   stateRevision: number
   modelId: string
@@ -795,13 +817,16 @@ export interface ShopAdvice {
   /** 使用默认值、依据不足或导致暂停的项目。 */
   missingInputs: string[]
   action: null | {
-    kind: 'buy' | 'refresh' | 'upgrade'
+    kind: 'buy' | 'refresh' | 'upgrade' | 'freeze' | 'sell' | 'field' | 'bench' | 'end' | 'equip' | 'link' | 'offer'
     /** 买干员时为 MatchState 原始槽位 0～5 及商品 ID。 */
     shopSlot: number | null
     targetId: string | null
+    label?: string | null
   }
   /** 当前合法集内的 softmax 占比、前两项 logit 差及候选数。 */
   preference: null | { topShare: number; logitGap: number | null; legalCount: number }
+  value?: number | null
+  candidates?: ShopAdviceCandidate[] | null
 }
 
 export interface Settings {
@@ -832,7 +857,9 @@ export interface Settings {
   /** 界面字重（v0.9.5）：'normal' 标准（默认）、'medium' 稍粗、'bold' 加粗。宿主只存 */
   uiFontWeight: 'normal' | 'medium' | 'bold'
   shopMarkers: boolean // 是否在游戏商店里给追踪的干员打标记
-  shopAdvice: boolean // 单人规程商店建议，默认关闭
+  shopAdvice: boolean // 商店建议，默认关闭
+  shopAdviceEngine: ShopAdviceEngineId
+  alphaArkModelsDir: string
   /** 三种商店标记各自的开关和颜色、框上的文字标签（v0.9.5）。shopMarkers 是总开关 */
   markerStyles: MarkerStyles
   /**
@@ -1554,8 +1581,8 @@ export interface PlacementPlan {
   basedOn: string
   /** 算完的时间（ISO） */
   computedAt: string
-  /** 这次按哪个目标算的（Settings.placementGoal） */
-  goal: PlacementGoal
+  /** 这次按哪个目标算的（Settings.placementGoal 或 AlphaArk 实时决策） */
+  goal: PlacementGoal | 'alphaark'
   /** 参与推荐的每个人一条 */
   moves: PlacementMove[]
   /** 其中待确认、按第 1 名算的人数（「有 n 格是猜的」） */
@@ -1763,6 +1790,7 @@ export interface Api {
   saveSession(s: Session): Promise<void>
   settings(): Promise<Settings>
   saveSettings(s: Settings): Promise<void>
+  getShopAdviceEngines(): Promise<ShopAdviceEngineStatus[]>
   appInfo(): Promise<AppInfo>
   /** 立即检查新版本，返回检查结果；过程中也会推送 update */
   checkUpdate(): Promise<UpdateStatus>

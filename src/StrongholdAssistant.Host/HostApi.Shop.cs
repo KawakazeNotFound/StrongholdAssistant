@@ -70,8 +70,16 @@ public sealed partial class HostApi
         ValidateSettings(settings);
         var theme = Theme(settings.GameTheme);
         SettingsStore.SaveSettings(settings);
-        lock (_fieldGate) Settings = settings;
+        SettingsDto previous;
+        lock (_fieldGate)
+        {
+            previous = Settings;
+            Settings = settings;
+        }
+        bool engineOrDirChanged = !string.Equals(previous.ShopAdviceEngine, settings.ShopAdviceEngine, StringComparison.Ordinal)
+            || !string.Equals(previous.AlphaArkModelsDir, settings.AlphaArkModelsDir, StringComparison.Ordinal);
         if (!settings.ShopAdvice) LeaveAdviceShop();
+        else if (previous.ShopAdvice && engineOrDirChanged) { ClearShopAdvice(); _ = UpdateShopAdviceAsync(); }
         if (!settings.Control.Enabled) StopControl("disabled");
         ConfigureLocalApi();
         ConfigureCollectionEnabled();
@@ -141,7 +149,10 @@ public sealed partial class HostApi
     }
 
     public int? UpgradeTarget => Match.Economy is { Level: { } level } economy
-        ? _trackingTarget?.Upgrades?.FirstOrDefault(u => u.Round == economy.Round && level < u.Level)?.Level : null;
+        ? _trackingTarget?.Upgrades?.FirstOrDefault(u => u.Round == economy.Round && level < u.Level)?.Level
+            ?? (Settings.ShopAdvice && _lastShopAdvice is { Status: "ready", Action.Kind: "upgrade" } && level < 6
+                ? level + 1 : null)
+        : null;
 
     // 与界面 stages.ts 的 currentStage、stageView 保持一致。
     private static LineupDto TrackingStageView(LineupDto lineup, int? fixedStage, int? round)
@@ -166,8 +177,11 @@ public sealed partial class HostApi
     {
         var names = TrackedNames;
         var secondary = SecondaryNames;
+        int? adviceSlot = Settings.ShopAdvice && _lastShopAdvice is { Status: "ready", Action: { Kind: "buy" or "offer", ShopSlot: int slot } }
+            ? slot : null;
         foreach (var item in items)
         {
+            item.IsAdvice = adviceSlot.HasValue && item.SlotIndex == adviceSlot.Value;
             item.IsTracked = names.Contains(item.Name);
             item.IsKey = item.IsTracked && (_trackingStage?.Members.Any(m =>
                 (m.Name == item.Name && m.Key == true)

@@ -5,7 +5,7 @@
   import Seg from './Seg.svelte'
   import { fontStack } from '../lib/fonts'
   import { ACCENTS } from '../lib/accent'
-  import { api, type BackupSummary, type CollectionMatch, type GameTheme, type ImportMode, type EmulatorInstance, type Settings, type UiSkin, type MarkerStyle, type GitHubTokenCheck } from '../lib/api'
+  import { api, type BackupSummary, type CollectionMatch, type GameTheme, type ImportMode, type EmulatorInstance, type Settings, type UiSkin, type MarkerStyle, type GitHubTokenCheck, type ShopAdviceEngineId, type ShopAdviceEngineStatus } from '../lib/api'
   import Icon from './Icon.svelte'
   import NotesList from './NotesList.svelte'
   import { plaza, PLAZA } from '../lib/plaza.svelte'
@@ -267,9 +267,44 @@
     skland = null
     app.showToast('已退出森空岛登录')
   }
+  // 商店建议引擎列表与模型目录
+  const DEFAULT_ADVICE_ENGINES: ShopAdviceEngineStatus[] = [
+    { id: 'garrison-sp3', label: 'garrison-sp3（单人规程）', available: true },
+    { id: 'alphaark_alldiy', label: 'AlphaArk 全自选联机绝境版', available: false },
+    { id: 'alphaark_bloodwolf', label: 'AlphaArk 血狼P2超叠版', available: false },
+    { id: 'alphaark', label: 'AlphaArk 原版', available: false },
+  ]
+  let adviceEngines = $state<ShopAdviceEngineStatus[]>(DEFAULT_ADVICE_ENGINES)
+  let alphaArkDirDraft = $state('')
+  $effect(() => {
+    alphaArkDirDraft = app.settings.alphaArkModelsDir ?? ''
+  })
+  const loadAdviceEngines = async () => {
+    try { adviceEngines = await api.getShopAdviceEngines() } catch { /* 保持旧状态 */ }
+  }
+  const setAdviceEngine = async (id: ShopAdviceEngineId) => {
+    if (app.settings.shopAdviceEngine === id) return
+    app.settings.shopAdviceEngine = id
+    await app.saveSettings()
+    await loadAdviceEngines()
+  }
+  const commitAlphaArkDir = async (forceRefresh = false) => {
+    const v = alphaArkDirDraft.trim()
+    alphaArkDirDraft = v
+    if (v === (app.settings.alphaArkModelsDir ?? '')) {
+      if (forceRefresh) await loadAdviceEngines()
+      return
+    }
+    app.settings.alphaArkModelsDir = v
+    await app.saveSettings()
+    await loadAdviceEngines()
+  }
+  const adviceIsAlphaArk = $derived(app.settings.shopAdviceEngine !== 'garrison-sp3')
+
   $effect(() => {
     if (app.settingsOpen) {
       loadInstances()
+      loadAdviceEngines()
       plaza.check()
       api.sklandAccount().then((a) => (skland = a))
     }
@@ -613,11 +648,35 @@
 
     <section>
       <label class="row">
-        <span class="lbl"><b>商店建议 <span class="beta">测试</span></b><small>单人规程里，本局页告诉你这一步该买谁、刷新还是升级</small></span>
+        <span class="lbl"><b>商店建议 <span class="beta">测试</span></b><small>{adviceIsAlphaArk ? '支持单人与联机全模式，给出买卡、刷新、升级、上下场等建议' : '单人规程里，本局页告诉你这一步该买谁、刷新还是升级'}</small></span>
         <input type="checkbox" class="sw" checked={app.settings.shopAdvice} onchange={(e) => set('shopAdvice', e.currentTarget.checked)} />
       </label>
       {#if app.settings.shopAdvice}
-        <p class="note">按你正在追踪的阵容的核心盟约当本局目标，没追踪阵容时不给建议。模型来自 garrison-rl（作者 CarlosDJY），只按单人规程训练过，仅供参考。</p>
+        <div class="themes inst">
+          {#each adviceEngines as eng (eng.id)}
+            <button class:on={app.settings.shopAdviceEngine === eng.id} onclick={() => setAdviceEngine(eng.id)}>
+              <span class="radio"></span>
+              <b>{eng.label}</b>
+              <em>{eng.available ? (eng.version ? `可用 · ${eng.version}` : '可用') : `不可用${eng.reason ? ' · ' + eng.reason : ''}`}</em>
+            </button>
+          {/each}
+        </div>
+        {#if adviceIsAlphaArk}
+          <div class="cdk">
+            <input
+              bind:value={alphaArkDirDraft}
+              placeholder="留空则默认 data/models 或 ALPHAARK_MODELS_DIR"
+              spellcheck="false"
+              autocomplete="off"
+              onblur={() => commitAlphaArkDir(false)}
+              onkeydown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+            />
+            <button class="btn" onclick={() => commitAlphaArkDir(true)}>刷新</button>
+          </div>
+          <p class="note">填写包含 alphaark_alldiy / alphaark_bloodwolf / alphaark 子目录的模型根目录；留空时优先读环境变量 ALPHAARK_MODELS_DIR，否则读程序目录下的 data/models。</p>
+        {:else}
+          <p class="note">按你正在追踪的阵容的核心盟约当本局目标，没追踪阵容时不给建议。模型来自 garrison-rl（作者 CarlosDJY），只按单人规程训练过，仅供参考。</p>
+        {/if}
       {/if}
     </section>
 

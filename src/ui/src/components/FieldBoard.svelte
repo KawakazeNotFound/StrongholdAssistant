@@ -105,15 +105,51 @@
 
   // ── 人：推演后的位置；推荐里有、但人不在推荐格上的，画成虚影
   let showPlan = $state(true)
-  const atCell = (c: FieldCell) => field.layout.find((x) => sameCell(x.at, c))
+  const PREVIEW_LS = 'sa_fieldboard.previewPlan'
+  let previewPlan = $state((() => {
+    try {
+      return localStorage.getItem(PREVIEW_LS) === 'true'
+    } catch {
+      return false
+    }
+  })())
+  $effect(() => {
+    try {
+      localStorage.setItem(PREVIEW_LS, String(previewPlan))
+    } catch {}
+  })
+  const moveN = $derived(field.plan ? field.plan.moves.filter((m) => !sameCell(m.from, m.to)).length : 0)
+  const isPreviewing = $derived(previewPlan && !!field.plan && moveN > 0 && !field.sandbox)
+  const isPlanMoved = (u: FieldUnit, at: FieldCell) =>
+    !!field.plan?.moves.some((m) => sameCell(m.from, u) && sameCell(m.to, at) && !sameCell(m.from, m.to))
+  const isPlanSrc = (u: FieldUnit) =>
+    showPlan && !!field.plan?.moves.some((m) => sameCell(m.from, u) && !sameCell(m.from, m.to))
+  const displayLayout = $derived.by(() => {
+    if (!isPreviewing || !field.plan) return field.layout
+    const targets = new Map<string, FieldCell>()
+    for (const m of field.plan.moves) targets.set(cellKey(m.from), m.to)
+    return field.layout.map((x) => {
+      const target = targets.get(cellKey(x.unit))
+      return target ? { unit: x.unit, at: target } : x
+    })
+  })
+  const atCell = (c: FieldCell) => {
+    const matches = displayLayout.filter((x) => sameCell(x.at, c))
+    if (matches.length <= 1) return matches[0]
+    return matches.find((x) => isPlanMoved(x.unit, x.at)) ?? matches[0]
+  }
   // 召唤物（任务 291，如鸟笼）：不是干员，画成淡色的圆，写名字第一个字；推演拖人时那格照样当有东西
   const summonAt = (c: FieldCell) => st?.summons?.find((s) => sameCell(s, c))
   // 推荐：每条 move 按 from 认人；人现在（含推演）不在推荐格上的，在推荐格上画虚影
   const placed = (m: PlacementMove) => field.layout.some((x) => sameCell(x.unit, m.from) && sameCell(x.at, m.to))
-  const ghosts = $derived(showPlan && field.plan ? field.plan.moves.filter((m) => !placed(m)).map((m) => ({ ...m.to, operator: m.operator, facing: m.facing })) : [])
+  const ghosts = $derived(
+    showPlan && !isPreviewing && field.plan
+      ? field.plan.moves.filter((m) => !placed(m)).map((m) => ({ ...m.to, operator: m.operator, facing: m.facing, fromZone: m.from.zone }))
+      : [],
+  )
   /** 已经站在推荐格上的人的朝向（显示小箭头） */
   const facingOf = (u: FieldUnit, at: FieldCell) =>
-    showPlan ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
+    showPlan || isPreviewing ? (field.plan?.moves.find((m) => sameCell(m.from, u) && sameCell(m.to, at))?.facing ?? null) : null
   // 推荐目标（Settings.placementGoal）：改了宿主重算；旧宿主没有这一项时按平衡
   const GOALS = [
     { id: 'leak', label: '漏怪最少', tip: '尽量一只不漏，不管叠层' },
@@ -130,7 +166,6 @@
   const busy = $derived(field.recognizing)
   const keyTip = $derived(app.settings.fieldHotkey ? `（${app.settings.fieldHotkey}）` : '')
   const hhmm = (iso: string) => new Date(iso).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-  const moveN = $derived(field.plan ? field.plan.moves.filter((m) => !sameCell(m.from, m.to)).length : 0)
   const ghostAt = (c: FieldCell) => ghosts.find((g) => sameCell(g, c))
 
   // ── 拖动推演：按下后移动超过 4px 才算拖，否则是点（打开确认面板）
@@ -288,7 +323,7 @@
 {#snippet slotBody(c: FieldCell)}
   {@const x = atCell(c)}
   {@const s = !x ? summonAt(c) : undefined}
-  {@const g = !x && !s ? ghostAt(c) : undefined}
+  {@const g = !s ? ghostAt(c) : undefined}
   {#if s}
     <span class="summon" title="召唤物：{s.name}{s.owner ? `（${s.owner} 的）` : ''}。不是干员，站位推荐不会往这格放人">
       <b>{[...s.name][0]}</b>
@@ -296,28 +331,38 @@
   {:else if x}
     <button
       class="unit"
-      class:moved={!sameCell(x.at, x.unit)}
+      class:moved={!sameCell(x.at, x.unit) && !isPreviewing}
+      class:plan-preview={isPreviewing && isPlanMoved(x.unit, x.at)}
+      class:plan-src={!isPreviewing && isPlanSrc(x.unit)}
       class:sel={sel === cellKey(x.unit)}
       class:dragging={drag?.moved && drag.unit === x.unit}
       onpointerdown={(e) => down(e, x.unit)}
       onpointermove={moveP}
       onpointerup={up}
       onpointercancel={() => (drag = null)}
-      title="{x.unit.operator ?? '不知道是谁'} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}。点一下改是谁，拖动可以推演站位"
+      title="{x.unit.operator ?? '不知道是谁'} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
     >
       {@render unitFace(x.unit)}
       {#if x.at.zone === 'board' && facingOf(x.unit, x.at)}<i class="dir {facingOf(x.unit, x.at)}"></i>{/if}
+      {#if g}
+        <span class="swap-plan" title="推荐改放：{g.operator}{g.facing ? `（朝${FACE[g.facing]}）` : ''}">
+          <img src={asset.operator(g.operator)} alt="" draggable="false" />
+          {#if g.facing}<i class="dir {g.facing}"></i>{/if}
+        </span>
+      {/if}
     </button>
   {:else if c.zone === 'bench' || placeable(b, c)}
     <button
       class="add"
+      class:has-plan={!!g}
       class:sel={!!addCell && sameCell(addCell, c)}
       onclick={() => addAt(c)}
-      title="{g ? `推荐：${g.operator}${g.facing ? `，朝${FACE[g.facing]}` : ''}。` : ''}这格有人但没认出来？点一下加上"
+      title="{g ? `推荐：${g.operator}${g.facing ? `，朝${FACE[g.facing]}` : ''}（${g.fromZone === 'bench' ? '从整备区上场' : '从棋盘挪入'}）。` : ''}这格有人但没认出来？点一下加上"
     >
       {#if g}
         <span class="plan">
           <img src={asset.operator(g.operator)} alt="" draggable="false" />
+          <em class="ptag">{g.fromZone === 'bench' ? '上场' : '挪入'}</em>
           {#if g.facing}<i class="dir {g.facing}"></i>{/if}
         </span>
       {:else}
@@ -338,6 +383,9 @@
         onclick={() => field.recognize()}
         title={auto ? `现在认一次场上，重算推荐${keyTip}` : `点一下认一次场上，算一次推荐${keyTip}`}
       ><Icon name="scan" size={13} />{busy ? '识别中' : '识别'}</button>
+      {#if field.plan && moveN > 0}
+        <button class="chip" class:on={previewPlan} onclick={() => (previewPlan = !previewPlan)} title="直接在小棋盘上预览摆好后的推荐站位（不改游戏）"><i></i>摆好预览</button>
+      {/if}
       {#if b}
         <button class="chip" class:on={showRoutes} onclick={() => (showRoutes = !showRoutes)} title="在小棋盘上画本回合敌人路线（和游戏里的路线覆盖分开）"><i></i>路线</button>
       {/if}
@@ -529,7 +577,9 @@
         {/if}
         <!-- 推演、推荐 -->
         <div class="foot">
-          {#if field.sandbox}
+          {#if isPreviewing}
+            <span class="sbx preview-note"><i></i>预览推荐摆法 · 点击「摆好预览」切回当前站位</span>
+          {:else if field.sandbox}
             <span class="sbx"><i></i>推演中 · 不影响游戏</span>
             <button class="act" onclick={() => field.reset()}><Icon name="refresh" size={13} />回到识别结果</button>
           {:else}
@@ -540,6 +590,7 @@
           {#if field.plan}
             {@const pl = field.plan}
             {@const rec = pl.recommended}
+            {@const isAlphaArk = pl.goal === 'alphaark'}
             {@const worst = rec && rec.streams.length > 1 ? rec.streams.reduce((a, x) => (x.leaked > a.leaked ? x : a)) : null}
             <div class="rh">
               <b>站位推荐</b>
@@ -550,7 +601,8 @@
               </span>
             </div>
             <div class="rh">
-              {#if pl.goal !== goal}<em class="stale">正在按「{GOALS.find((g) => g.id === goal)?.label}」重算…</em>
+              {#if isAlphaArk}<em class="mv">AlphaArk 推荐{moveN ? ` · 挪 ${moveN} 人` : ''}</em>
+              {:else if pl.goal !== goal}<em class="stale">正在按「{GOALS.find((g) => g.id === goal)?.label}」重算…</em>
               {:else if field.planStale}<em class="stale">场上变了，等重新算</em>
               {:else}<em class="mv">{moveN ? `游戏里要挪 ${moveN} 人` : '现在就是推荐站位'}</em>{/if}
               <span class="sp"></span>
@@ -559,7 +611,7 @@
               {#if moveN && control.settings.enabled}
                 <button
                   class="act game"
-                  disabled={field.planStale || pl.goal !== goal || control.running}
+                  disabled={field.planStale || (!isAlphaArk && pl.goal !== goal) || control.running}
                   title={field.planStale ? '场上变了，等重新算完再摆' : control.running ? '上一批操作还没做完' : `在游戏里照推荐挪这 ${moveN} 人（${MODES.find((m) => m.id === control.settings.mode)?.label}）`}
                   onclick={() => control.run(() => api.runPlacement())}
                 ><Icon name="play" size={12} />游戏里摆</button>
@@ -576,11 +628,15 @@
                 <p class="sim sub">叠层：{#each rec.layers as l, i (l.covenant)}{i ? ' · ' : ''}{app.cov(l.covenant)?.name ?? l.covenant} <b>{l.layers}</b> 层{/each}</p>
               {/if}
             {/if}
-            <p class="asm">
-              {#if field.plan.guessed}有 {field.plan.guessed} 格是猜的（待确认的按最像的算）。{/if}
-              {#if field.plan.skipped.length}{field.plan.skipped.length} 格认不出或没有资料，没算进去。{/if}
-              按这些假设算的：{field.plan.assumptions.join('；')}。结果是近似推荐，漏 0 只也不等于一定守住。
-            </p>
+            {#if isAlphaArk}
+              <p class="asm">{pl.assumptions.join('；')}</p>
+            {:else}
+              <p class="asm">
+                {#if field.plan.guessed}有 {field.plan.guessed} 格是猜的（待确认的按最像的算）。{/if}
+                {#if field.plan.skipped.length}{field.plan.skipped.length} 格认不出或没有资料，没算进去。{/if}
+                按这些假设算的：{field.plan.assumptions.join('；')}。结果是近似推荐，漏 0 只也不等于一定守住。
+              </p>
+            {/if}
           {:else}
             <b>站位推荐</b><span>{field.planPending ? '正在算，算好会显示在这块棋盘上…' : '休整时点「识别」，会在这块棋盘上给出推荐站位'}</span>
           {/if}
@@ -1017,6 +1073,10 @@
     height: 100%;
     color: transparent;
   }
+  .add.has-plan {
+    position: relative;
+    z-index: 2;
+  }
   .add:hover,
   .add.sel {
     color: var(--fg-3);
@@ -1054,20 +1114,65 @@
     font-size: var(--fs-xs);
     cursor: default;
   }
+  .unit.plan-src .face {
+    outline: 2px dashed var(--mint);
+    outline-offset: -1px;
+  }
+  .unit.plan-preview .face {
+    outline: 2px solid var(--mint);
+    outline-offset: -1px;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--mint) 60%, transparent);
+  }
   .plan {
     position: relative;
     display: block;
-    width: 80%;
-    height: 80%;
-    opacity: 0.45;
-    outline: 1px dashed var(--mint);
-    outline-offset: 1px;
+    width: 84%;
+    height: 84%;
+    opacity: 0.92;
+    outline: 2px solid var(--mint);
+    outline-offset: 0;
+    box-shadow: 0 0 8px color-mix(in srgb, var(--mint) 55%, transparent);
+    background: var(--bg-0);
   }
   .plan img {
     width: 100%;
     height: 100%;
     object-fit: cover;
-    filter: grayscale(0.4);
+  }
+  .ptag {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    padding: 0 2px;
+    font-style: normal;
+    font-size: max(8px, calc(var(--cell) * 0.24));
+    line-height: 1.25;
+    font-weight: 700;
+    text-align: center;
+    color: var(--mint-ink);
+    background: color-mix(in srgb, var(--mint) 92%, black);
+    pointer-events: none;
+  }
+  .swap-plan {
+    position: absolute;
+    right: -2px;
+    bottom: -2px;
+    z-index: 4;
+    width: 56%;
+    height: 56%;
+    border: 2px solid var(--mint);
+    background: var(--bg-0);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--mint) 65%, transparent);
+    pointer-events: none;
+  }
+  .swap-plan img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+  }
+  .sbx.preview-note {
+    color: var(--mint);
   }
   .float {
     position: fixed;
@@ -1198,10 +1303,11 @@
   /* 朝向：格子边上的小三角，指向干员面对的方向（攻击范围那边） */
   .dir {
     position: absolute;
-    z-index: 2;
+    z-index: 3;
     width: 0;
     height: 0;
-    border: max(3px, calc(var(--cell) * 0.1)) solid transparent;
+    border: max(5px, calc(var(--cell) * 0.14)) solid transparent;
+    filter: drop-shadow(0 0 2px rgba(0, 0, 0, 0.9));
     pointer-events: none;
   }
   .dir.right {

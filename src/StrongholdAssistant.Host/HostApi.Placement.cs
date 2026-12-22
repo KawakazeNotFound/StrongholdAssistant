@@ -153,4 +153,37 @@ public sealed partial class HostApi
         NotifyPlacement(result);
         published?.Invoke();
     }
+
+    internal void PublishAlphaArkPlacement(PlacementMove[] moves, string label)
+    {
+        if (Field is not { } field || moves.Length == 0) return;
+        string note = $"由 {ActiveShopModelId} 实时决策生成：{label}";
+        var result = new PlacementResult(field.UpdatedAt, DateTimeOffset.UtcNow.ToString("O"),
+            "alphaark", moves, 0, [], null, null, [note]);
+        int generation;
+        lock (_placementGate)
+        {
+            if (_placement is { Goal: "alphaark" } cur && cur.Moves.SequenceEqual(moves) && cur.Assumptions.SequenceEqual([note]))
+                return;
+            _placementStop?.Cancel();
+            generation = ++_placementGeneration;
+            _placementSignature = null;
+        }
+        PublishPlacement(result, generation);
+    }
+
+    internal void ClearAlphaArkPlacement()
+    {
+        int generation;
+        lock (_placementGate)
+        {
+            if (_placement?.Goal != "alphaark") return;
+            _placementStop?.Cancel();
+            generation = ++_placementGeneration;
+            _placementSignature = null;
+            _placement = null;
+        }
+        // Route through PublishPlacement so non-UI callers holding _fieldGate dispatch asynchronously via BeginInvoke.
+        PublishPlacement(null, generation);
+    }
 }

@@ -38,6 +38,23 @@ public sealed partial class HostApi
     private int _fieldReaderGeneration;
     private Task _fieldIdentityWork = Task.CompletedTask;
     private int? _fieldRestRound;
+    private string? _lastAlphaArkFieldShopKey;
+    private int _lastAlphaArkRemainingDeploy = int.MinValue;
+    private long _lastAlphaArkFieldScanTicks;
+
+    internal static bool ShouldRunAlphaArkFieldScan(
+        int? fieldRound,
+        int? economyRound,
+        string? lastShopKey,
+        string shopKey,
+        int lastRemainingDeploy,
+        int? remainingDeploy,
+        long lastScanTicks,
+        long nowTicks) =>
+        fieldRound != economyRound
+        || lastScanTicks == 0
+        || (shopKey != "collapsed" && !string.Equals(lastShopKey, shopKey, StringComparison.Ordinal))
+        || (remainingDeploy.HasValue && remainingDeploy.Value != lastRemainingDeploy);
 
     private void ObserveFieldPhase(EconomyReading? reading)
     {
@@ -125,14 +142,84 @@ public sealed partial class HostApi
     {
         if (economy is { IsFinalRound: true, Round: null } && Match.Mode is { } mode)
             economy = economy with { Round = _boardRouteStore.LastRound(Match.Solo, mode.Id) };
-        bool advice = AdviceMode && adviceSurface && mainScreen && shopVisible && economy is { IsRest: true };
-        shopVisible |= _shopReader?.EmptySlots.Length == 6;
-        await ObserveBoardTurn(frame, at, economy, mainScreen, shopVisible, shop);
+        bool alphaArkEngine = AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine);
+        int emptyCount = _shopReader?.EmptySlots.Length ?? 0;
+        bool effectiveShopVisible = shopVisible || emptyCount == 6
+            || (alphaArkEngine && (emptyCount > 0 || (economy is { IsRest: true, Level: not null, Money: not null })));
+        bool advice = AdviceMode && adviceSurface && mainScreen
+            && (alphaArkEngine ? effectiveShopVisible : shopVisible)
+            && economy is { IsRest: true };
+        bool alphaArkRest = AdviceMode && adviceSurface && mainScreen && economy is { IsRest: true } && alphaArkEngine;
+        bool alphaArkHoldingDrag = AdviceMode && adviceSurface && alphaArkEngine && economy is { IsRest: true } && !mainScreen;
+        shopVisible |= emptyCount == 6;
+        await ObserveBoardTurn(frame, at, economy, mainScreen, alphaArkEngine ? effectiveShopVisible : shopVisible, shop);
+        if (alphaArkHoldingDrag) return;
         // 命令等待首份结果时消费下一张正常扫描的休整帧；自动认人设置可以保持关闭。
         bool requested;
         lock (_fieldGate) requested = _fieldReader != null && _nextField != null && economy is { IsRest: true } && mainScreen;
-        if (!advice) LeaveAdviceShop();
-        if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice) return;
+        if (!advice)
+        {
+            if (alphaArkRest)
+            {
+                Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
+                LeaveAdviceShop(interrupted: true, clearMessage: false);
+                _ = UpdateCollapsedAlphaArkPlacementAsync();
+            }
+            else
+            {
+                Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
+                LeaveAdviceShop();
+            }
+        }
+        else if (alphaArkEngine)
+        {
+            Volatile.Write(ref _alphaArkShopCurrentlyOpen, true);
+        }
+        if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice && !alphaArkRest) return;
+        if ((advice || alphaArkRest) && alphaArkEngine && !Settings.Collect && !requested)
+        {
+            // Fire AlphaArk immediately without waiting ~2.1s for board/bench OCR.
+            if (advice) _ = UpdateShopAdviceAsync();
+            string shopKey = advice
+                ? string.Join("|", shop.OrderBy(c => c.SlotIndex).Select(c => $"{c.SlotIndex}:{c.Name}"))
+                : "collapsed";
+            int? remainingDeploy = economy?.RemainingDeploy;
+            long nowTicks = Environment.TickCount64;
+            bool needFieldScan = ShouldRunAlphaArkFieldScan(
+                Field?.Round, economy?.Round,
+                Volatile.Read(ref _lastAlphaArkFieldShopKey), shopKey,
+                Volatile.Read(ref _lastAlphaArkRemainingDeploy), remainingDeploy,
+                Volatile.Read(ref _lastAlphaArkFieldScanTicks), nowTicks);
+            if (_fieldReader is null || !needFieldScan || !await _fieldScanGate.WaitAsync(0)) return;
+            if (shopKey != "collapsed")
+                Volatile.Write(ref _lastAlphaArkFieldShopKey, shopKey);
+            if (remainingDeploy is int rd)
+                Volatile.Write(ref _lastAlphaArkRemainingDeploy, rd);
+            Volatile.Write(ref _lastAlphaArkFieldScanTicks, nowTicks);
+            var frameCopy = (byte[])frame.Clone();
+            var shopCopy = shop.ToArray();
+            long startShopVersion = Volatile.Read(ref _shopStateVersion);
+            bool scanAdvice = advice;
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await ReadFieldCoreAsync(frameCopy, at, economy, mainScreen, scanAdvice && shopVisible, shopCopy, false, false, publishField: true, expectedShopVersion: startShopVersion);
+                    if (Volatile.Read(ref _shopStateVersion) != startShopVersion)
+                    {
+                        Volatile.Write(ref _lastAlphaArkFieldScanTicks, 0);
+                        return;
+                    }
+                    _ = scanAdvice ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
+                }
+                catch (Exception ex)
+                {
+                    ASPAssistant.Core.AppLogger.Warn("Field", $"AlphaArk background field scan failed: {ex.Message}");
+                }
+                finally { _fieldScanGate.Release(); }
+            });
+            return;
+        }
         if (!await _fieldScanGate.WaitAsync(0)) return;
         try
         {
@@ -151,13 +238,16 @@ public sealed partial class HostApi
         try
         {
             await ReadFieldCoreAsync(frame, at, economy, mainScreen, shopVisible, shop, true);
+            if (Settings.ShopAdvice && AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                _ = shopVisible ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
             return Field!;
         }
         finally { _fieldScanGate.Release(); }
     }
 
     private async Task ReadFieldCoreAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
-        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, bool force, bool requested = false)
+        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, bool force, bool requested = false,
+        bool publishField = false, long? expectedShopVersion = null)
     {
         var collectionClock = Settings.Collect ? System.Diagnostics.Stopwatch.StartNew() : null;
         var capturedEconomy = economy;
@@ -187,10 +277,12 @@ public sealed partial class HostApi
         _fieldIdentityWork = Task.Run(() =>
         {
             FieldState? changed = null;
+            bool publish = Settings.FieldAuto || force || publishField;
             lock (_fieldGate)
             {
-                if (generation != _fieldGeneration || at < _actionsAppliedAt) return;
-                if (observation.MainScreen && observation.IsRest && (force || requested || Settings.FieldAuto)) _inferredState = null;
+                if (generation != _fieldGeneration || at < _actionsAppliedAt
+                    || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)) return;
+                if (observation.MainScreen && observation.IsRest && (publish || requested)) _inferredState = null;
                 _fieldTracker.ConfigureCandidatePool(match.BannedOperators, match.CustomPicks is null ? null : custom);
                 _fieldTracker.SeedRoster(strategy, custom, observation.Round, at);
                 var before = Settings.Collect ? _fieldTracker.State : null;
@@ -206,12 +298,12 @@ public sealed partial class HostApi
                 if (Settings.Collect) CollectObservation(frame, observation, before, _fieldTracker.State,
                     _collectionComparisons?.ToArray() ?? [], force, collectionClock?.Elapsed.TotalMilliseconds ?? 0, rest);
                 _collectionComparisons = null; _comparingObservation = null;
-                if (Settings.FieldAuto || force) _fieldOverlayGeometry = geometry;
+                if (publish) _fieldOverlayGeometry = geometry;
             }
             if (fieldMap != Field?.MapId) ScheduleStrategyAdvice(mapOnly: true);
             using var publishTiming = FieldRecognitionTiming.Measure("publish");
-            if (Settings.FieldAuto || force) FieldOverlayChanged?.Invoke(Field, geometry);
-            if (changed is not null && (Settings.FieldAuto || force))
+            if (publish) FieldOverlayChanged?.Invoke(Field, geometry);
+            if (changed is not null && publish)
             {
                 RecomputeTracking();
                 _publishingManualField = force;
@@ -253,6 +345,11 @@ public sealed partial class HostApi
     {
         InvalidateCollectionFrame();
         _fieldRestRound = null;
+        Volatile.Write(ref _lastAlphaArkFieldShopKey, null);
+        Volatile.Write(ref _lastAlphaArkRemainingDeploy, int.MinValue);
+        Volatile.Write(ref _lastAlphaArkFieldScanTicks, 0);
+        Volatile.Write(ref _lastObservedShopStateSig, null);
+        Interlocked.Increment(ref _shopStateVersion);
         ResetPlacement();
         bool hadState;
         lock (_fieldGate)

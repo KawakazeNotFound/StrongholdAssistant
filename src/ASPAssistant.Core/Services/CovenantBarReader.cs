@@ -34,15 +34,16 @@ public sealed class CovenantBarReader(IOcrEngine ocr, string dataDirectory, IRea
         return await ReadBarAsync(bar);
     }
 
-    // 收店或商品很少时，卡距测不准。用盟约外圈左上弧的蓝边和外侧暗底量顶栏自己的缩放。
+    // Closure 外圈为蓝色 (B 中位数 ~175..226, B > G)，Terminal 外圈为薄荷青 (G 中位数 ~201..206, B 中位数 ~160..163)。
+    private static bool IsRingColor(Color p) =>
+        (p.B > 100 && p.B > p.R * 1.4 && p.B > p.G * 1.05)
+        || (p.G > 110 && p.B > 80 && p.G > p.R * 1.4 && p.B > p.R * 1.2);
+
+    // 收店或商品很少时，卡距测不准。用盟约外圈左上弧的环色边和外侧暗底量顶栏自己的缩放。
     private static double BarScale(Bitmap image, double shopScale)
     {
         double unit = image.Height / 1080d, best = 0, result = unit * shopScale;
-        bool Blue(int x, int y)
-        {
-            var p = image.GetPixel(x, y);
-            return p.B > 100 && p.B > p.R * 1.4 && p.B > p.G * 1.05;
-        }
+        bool Ring(int x, int y) => IsRingColor(image.GetPixel(x, y));
         var angles = Enumerable.Range(0, 10).Select(i => (174 + i * 8) * Math.PI / 180)
             .Select(a => (X: Math.Cos(a), Y: Math.Sin(a))).ToArray();
         foreach (double scale in new[] { 1, 100 / 90d, shopScale }.Concat(Enumerable.Range(1, 4).Select(i => (90 + 2 * i) / 90d)).Distinct())
@@ -52,11 +53,11 @@ public sealed class CovenantBarReader(IOcrEngine ocr, string dataDirectory, IRea
             int half = Math.Min(image.Width / 2 - (int)Math.Ceiling(42 * s), (int)(380 * s));
             for (int x = image.Width / 2 - half; x <= image.Width / 2 + half; x += Math.Max(1, (int)s))
             {
-                if (!Blue(x - (int)Math.Round(32 * s), y)) continue;
+                if (!Ring(x - (int)Math.Round(32 * s), y)) continue;
                 int hits = 0;
                 foreach (var a in angles)
                 {
-                    bool At(double radius) => Blue(x + (int)Math.Round(radius * s * a.X), y + (int)Math.Round(radius * s * a.Y));
+                    bool At(double radius) => Ring(x + (int)Math.Round(radius * s * a.X), y + (int)Math.Round(radius * s * a.Y));
                     if (At(39) || !At(32)) continue;
                     hits += 1 + (At(31) ? 1 : 0) + (At(34) ? 1 : 0);
                 }
@@ -73,13 +74,12 @@ public sealed class CovenantBarReader(IOcrEngine ocr, string dataDirectory, IRea
         var columns = new List<int>();
         for (int x = 0; x < 860; x++)
         {
-            int blue = 0;
+            int ring = 0;
             for (int y = 22; y < 61; y++)
             {
-                var p = bar.GetPixel(x, y);
-                if (p.B > 100 && p.B > p.R * 1.4 && p.B > p.G * 1.05) blue++;
+                if (IsRingColor(bar.GetPixel(x, y))) ring++;
             }
-            if (blue >= 5) columns.Add(x);
+            if (ring >= 5) columns.Add(x);
         }
         var rings = Runs(columns, 15).Where(r => r[^1] - r[0] >= 12).ToArray();
         if (rings.Length == 0) return new(false, []);

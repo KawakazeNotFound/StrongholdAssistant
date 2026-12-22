@@ -18,6 +18,8 @@ public sealed class GameConnectionService : IDisposable
     private readonly EmulatorCapture _capture = new();
     private (string Serial, int Display)? _loggedCapture;
     private MaaAdbController? _controller;
+    private bool _extrasDisabled;
+    private bool _usingExtras;
     private EmulatorDevice? _device;
     private IReadOnlyList<EmulatorDevice> _devices = [];
     private DateTime _discoverAfter, _retryAfter;
@@ -49,6 +51,8 @@ public sealed class GameConnectionService : IDisposable
             WindowCapture.Dispose();
             _controller?.Dispose();
             _controller = null;
+            _extrasDisabled = false;
+            _usingExtras = false;
             _device = null;
             _loggedCapture = null;
             _discoverAfter = _retryAfter = default;
@@ -111,6 +115,8 @@ public sealed class GameConnectionService : IDisposable
                 WindowCapture.Dispose();
                 _controller?.Dispose();
                 _controller = null;
+                _extrasDisabled = false;
+                _usingExtras = false;
                 _device = selected.Device;
                 _retryAfter = default;
                 if (_device is null) _loggedCapture = null;
@@ -165,37 +171,57 @@ public sealed class GameConnectionService : IDisposable
                 using var image = new MaaImageBuffer();
                 if (_device.DisplayId == 0)
                 {
-                    // 已确认游戏在主屏，保留原有截图方法和性能。
-                    if (_controller is null)
+                    // 局域网地址（MuMu 桥接网络）连上后 MaaFramework 试截图方式时整个进程崩过（诊断包 44），
+                    // 这种地址、以及这台电脑崩过一次以后，只用最基本的两种方式，且跳过 EmulatorExtras。
+                    var safe = CrashGuard.AdbSafe || !MuMuFallback.IsLoopback(_device.Serial);
+                    bool usedExtras = false;
+                    if (!safe && !_extrasDisabled && _device.Kind == "mumu" && (_usingExtras || _controller is null))
                     {
-                        // 局域网地址（MuMu 桥接网络）连上后 MaaFramework 试截图方式时整个进程崩过（诊断包 44），
-                        // 这种地址、以及这台电脑崩过一次以后，只用最基本的两种方式
-                        var safe = CrashGuard.AdbSafe || !MuMuFallback.IsLoopback(_device.Serial);
-                        CrashGuard.AdbStarting();
-                        _controller = new MaaAdbController(_device.AdbPath, _device.Serial,
-                            safe ? AdbScreencapMethods.Encode | AdbScreencapMethods.EncodeToFileAndPull
-                                : AdbScreencapMethods.Encode | AdbScreencapMethods.EncodeToFileAndPull
-                                    | AdbScreencapMethods.RawWithGzip | AdbScreencapMethods.RawByNetcat,
-                            AdbInputMethods.AdbShell, config: safe ? "{}" : _device.Config,
-                            agentPath: Path.Combine(AppContext.BaseDirectory, "MaaAgentBinary"), link: LinkOption.None);
-                        if (_controller.LinkStart().Wait() != MaaJobStatus.Succeeded)
+                        try
                         {
-                            _capture.LogFailure(_device, method, "n/a", "LinkStart failed");
-                            _controller.Dispose();
-                            _controller = null;
-                            _retryAfter = DateTime.UtcNow.AddSeconds(5);
-                            SetState(State with { Problem = _adbAddress.Length > 0
-                                ? GameSourceSelection.ManualAdbProblem(_adbAddress)
-                                : _device.Kind == "ldplayer" ? GameSourceSelection.LdAdbProblem : GameSourceSelection.AdbProblem,
-                                Width = 0, Height = 0 });
-                            return null;
+                            CaptureExtrasInto(image);
+                            _usingExtras = true;
+                            method = "MuMu EmulatorExtras";
+                            usedExtras = true;
+                            CrashGuard.AdbLinked();
                         }
-                        _controller.SetOption_ScreenshotUseRawSize(true);
+                        catch (Exception ex)
+                        {
+                            _capture.LogFailure(_device, "MuMu EmulatorExtras", "n/a", ex.Message);
+                            _extrasDisabled = true;
+                            _usingExtras = false;
+                        }
                     }
-                    var status = _controller.Screencap().Wait();
-                    if (status != MaaJobStatus.Succeeded) throw new IOException($"Screencap status={status}");
-                    if (!_controller.GetCachedImage(image) || image.IsEmpty) throw new IOException("Cached image is empty");
-                    CrashGuard.AdbLinked();
+                    if (!usedExtras)
+                    {
+                        if (_controller is null)
+                        {
+                            CrashGuard.AdbStarting();
+                            _controller = new MaaAdbController(_device.AdbPath, _device.Serial,
+                                safe ? AdbScreencapMethods.Encode | AdbScreencapMethods.EncodeToFileAndPull
+                                    : AdbScreencapMethods.Encode | AdbScreencapMethods.EncodeToFileAndPull
+                                        | AdbScreencapMethods.RawWithGzip | AdbScreencapMethods.RawByNetcat,
+                                AdbInputMethods.AdbShell, config: safe ? "{}" : _device.Config,
+                                agentPath: Path.Combine(AppContext.BaseDirectory, "MaaAgentBinary"), link: LinkOption.None);
+                            if (_controller.LinkStart().Wait() != MaaJobStatus.Succeeded)
+                            {
+                                _capture.LogFailure(_device, method, "n/a", "LinkStart failed");
+                                _controller.Dispose();
+                                _controller = null;
+                                _retryAfter = DateTime.UtcNow.AddSeconds(5);
+                                SetState(State with { Problem = _adbAddress.Length > 0
+                                    ? GameSourceSelection.ManualAdbProblem(_adbAddress)
+                                    : _device.Kind == "ldplayer" ? GameSourceSelection.LdAdbProblem : GameSourceSelection.AdbProblem,
+                                    Width = 0, Height = 0 });
+                                return null;
+                            }
+                            _controller.SetOption_ScreenshotUseRawSize(true);
+                        }
+                        var status = _controller.Screencap().Wait();
+                        if (status != MaaJobStatus.Succeeded) throw new IOException($"Screencap status={status}");
+                        if (!_controller.GetCachedImage(image) || image.IsEmpty) throw new IOException("Cached image is empty");
+                        CrashGuard.AdbLinked();
+                    }
                 }
                 else
                 {
@@ -257,7 +283,7 @@ public sealed class GameConnectionService : IDisposable
         }
     }
 
-    private byte[]? CaptureExtras()
+    private void CaptureExtrasInto(MaaImageBuffer image)
     {
         try
         {
@@ -275,13 +301,8 @@ public sealed class GameConnectionService : IDisposable
             }
             var status = _controller.Screencap().Wait();
             if (status != MaaJobStatus.Succeeded) throw new IOException($"Screencap status={status}");
-            using var image = new MaaImageBuffer();
-            if (!_controller.GetCachedImage(image) || image.IsEmpty
-                || !WindowGeometry.IsSupportedGameAspectRatio(image.Width, image.Height))
-                throw new IOException("图像为空、无效或不是横屏 16:9");
-            if (!image.TryGetEncodedData(out byte[]? png) || png is null || png.Length == 0)
-                throw new IOException("Encoded image is empty");
-            return png;
+            if (!_controller.GetCachedImage(image) || image.IsEmpty)
+                throw new IOException("Cached image is empty");
         }
         catch
         {
@@ -289,6 +310,17 @@ public sealed class GameConnectionService : IDisposable
             _controller = null;
             throw;
         }
+    }
+
+    private byte[]? CaptureExtras()
+    {
+        using var image = new MaaImageBuffer();
+        CaptureExtrasInto(image);
+        if (!WindowGeometry.IsSupportedGameAspectRatio(image.Width, image.Height))
+            throw new IOException("图像为空、无效或不是横屏 16:9");
+        if (!image.TryGetEncodedData(out byte[]? png) || png is null || png.Length == 0)
+            throw new IOException("Encoded image is empty");
+        return png;
     }
 
     private void SetState(GameConnectionState state)
@@ -340,6 +372,8 @@ public sealed class GameConnectionService : IDisposable
             WindowCapture.Dispose();
             _controller?.Dispose();
             _controller = null;
+            _extrasDisabled = false;
+            _usingExtras = false;
         }
     }
 }

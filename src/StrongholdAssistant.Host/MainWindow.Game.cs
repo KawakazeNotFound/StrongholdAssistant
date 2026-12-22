@@ -85,8 +85,12 @@ public partial class MainWindow
             if (name is "controlJob" or "shopAdvice")
             {
                 // 执行线程发布不可变快照；停止键和 UI 查询都不能等待 UI 线程回调。
-                Dispatcher.BeginInvoke(() => Browser.CoreWebView2.PostWebMessageAsJson(
-                    JsonSerializer.Serialize(new { @event = name, data = value }, HostApi.JsonOptions)));
+                Dispatcher.BeginInvoke(() =>
+                {
+                    Browser.CoreWebView2.PostWebMessageAsJson(
+                        JsonSerializer.Serialize(new { @event = name, data = value }, HostApi.JsonOptions));
+                    if (name == "shopAdvice" && !_closing) RefreshShopOverlay();
+                });
                 return;
             }
             if (value is ScanStatus status && _scanner is not null)
@@ -204,6 +208,7 @@ public partial class MainWindow
         };
         _scanner.ObserveFieldAsync = (frame, at, economy, main, visible, shop) =>
             _api.ObserveFieldAsync(frame, at, economy, main, visible, shop, !_scanner.BoardDetailVisible);
+        _api.PromoBannerVisible = () => _scanner.BoardPromoVisible;
         void ConfigureCollection()
         {
             _scanner.CollectionFrame = _api.Settings.Collect ? _api.ObserveCollectionFrame : null;
@@ -740,12 +745,14 @@ public partial class MainWindow
     private void RefreshShopOverlay(bool animate = true)
     {
         _api.UpdateShopTracking(_shopItems);
-        var items = _api.Settings.ShopMarkers ? _shopItems : [];
+        var items = _api.Settings.ShopMarkers
+            ? _shopItems
+            : _api.Settings.ShopAdvice ? _shopItems.Where(i => i.IsAdvice).ToArray() : [];
         _overlay.UpdateShopItems(items, animate, _api.Settings.MarkerStyles);
         _overlay.UpdateLayerSettings(_api.Settings.OverlayLayers);
         _overlay.UpdateUpgrade(_upgradeButton, _api.UpgradeTarget);
         if (!_connectGame || _closing || _capturingInformation || _lastGameRect is null
-            || (!items.Any(i => i.IsTracked || i.IsSecondary) && !_overlay.HasOverlayContent))
+            || (!items.Any(i => i.IsAdvice || i.IsTracked || i.IsSecondary) && !_overlay.HasOverlayContent))
         {
             _overlay.Hide();
             return;

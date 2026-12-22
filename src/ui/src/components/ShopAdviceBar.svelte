@@ -1,14 +1,30 @@
 <script lang="ts">
   import { app } from '../lib/state.svelte'
+  import { field } from '../lib/field.svelte'
   import Icon from './Icon.svelte'
 
-  // 商店建议（409，单人规程，设置「商店建议」打开才有）：模型来自 garrison-rl（作者 CarlosDJY）。
-  // 一行：「建议 买第 2 格 摆渡人 · 把握 62%」；给不出时说一句为什么、怎么办。
+  // 商店建议（设置「商店建议」打开才有）：支持 garrison-sp3（单人规程）与 AlphaArk（全模式）。
   const a = $derived(app.settings.shopAdvice ? app.shopAdvice : null)
   const name = (charId: string | null) => (charId ? app.catalog.operators.find((o) => o.charId === charId)?.name : undefined)
 
+  const ENGINE_BADGES: Record<string, string> = {
+    alphaark_alldiy: 'AlphaArk · 全自选',
+    alphaark_bloodwolf: 'AlphaArk · 血狼',
+    alphaark: 'AlphaArk · 原版',
+  }
+  const engineBadge = $derived(a ? (ENGINE_BADGES[a.modelId] ?? null) : null)
+  const tooltip = $derived(
+    engineBadge
+      ? `商店建议来自 ${engineBadge} 推理引擎，支持单人与联机全模式，仅供参考`
+      : '商店建议来自 garrison-rl（作者 CarlosDJY）的模型，只按单人规程训练过，仅供参考',
+  )
+
   // 宿主给的暂停原因（英文代号）按先后挑第一个能说清的；其余是「用了默认值」，不打扰玩家
   const REASONS: [string, string][] = [
+    ['alphaArkUnavailable', 'AlphaArk 引擎不可用，请在设置里检查模型目录'],
+    ['alphaArkError', 'AlphaArk 推理失败，请查看日志或重新切换引擎'],
+    ['shopClosed', '展开游戏右下角商店后，将自动给出本步决策'],
+    ['shopWaiting', '正在等待商店画面稳定…'],
     ['mode', '只在单人规程里给建议'],
     ['targetCovenant', '先在「阵容」页追踪一套阵容，用它的核心盟约当本局目标'],
     ['unitIdentity', '场上或备战区有人没认出来，先点「场上」的「识别」'],
@@ -24,43 +40,106 @@
     ['onlyEndRound', '这一轮没什么可买的了'],
     ['unsupportedTopAction', '这一轮模型更想卖人或直接结束，先不给建议'],
   ]
-  const reason = $derived(a?.status === 'unavailable' ? (REASONS.find(([k]) => a.missingInputs.includes(k))?.[1] ?? null) : null)
+  const UNITS_ALPHAARK_MSG = '正在自动识别场上与备战区，或点下方「场上」的「识别」（Alt+F）'
+  const reason = $derived.by(() => {
+    if (a?.status !== 'unavailable') return null
+    const hit = REASONS.find(([k]) => !(engineBadge !== null && k === 'mode') && a.missingInputs.includes(k))
+    if (!hit) return null
+    if (engineBadge !== null && (hit[0] === 'units' || hit[0] === 'unitIdentity')) return UNITS_ALPHAARK_MSG
+    return hit[1]
+  })
   const act = $derived(a?.status === 'ready' ? a.action : null)
   const label = $derived.by(() => {
     if (!act) return ''
+    if (act.label) return act.label
     if (act.kind === 'refresh') return '刷新商店'
     if (act.kind === 'upgrade') return '升级调度中心'
-    const n = name(act.targetId)
-    return `买第 ${(act.shopSlot ?? 0) + 1} 格${n ? ' ' + n : ''}`
+    if (act.kind === 'freeze') return '冻结商店'
+    if (act.kind === 'sell') return `卖出${act.targetId ? ' ' + act.targetId : '干员'}`
+    if (act.kind === 'field') return `上场${act.targetId ? ' ' + act.targetId : '干员'}`
+    if (act.kind === 'bench') return `下场${act.targetId ? ' ' + act.targetId : '干员'}`
+    if (act.kind === 'end') return '结束回合'
+    if (act.kind === 'buy') {
+      const n = name(act.targetId)
+      return `买第 ${(act.shopSlot ?? 0) + 1} 格${n ? ' ' + n : ''}`
+    }
+    return act.kind
   })
   const share = $derived(a?.preference ? Math.round(a.preference.topShare * 100) : null)
+  const alts = $derived(a?.status === 'ready' && a.candidates && a.candidates.length > 1 ? a.candidates.slice(1, 3) : [])
+  const ADAPT_FAMILY: Record<string, string> = { bounty: '悬赏决策', supply: '道具补给', shop: '机密商店', tactic: '战术决策' }
+  const adaptTop = $derived.by(() => {
+    const ad = app.match.adaptAdvice
+    if (!ad || ad.status !== 'ok' || !ad.engine || !(ad.engine in ENGINE_BADGES)) return null
+    const best = ad.cards.find((c) => c.rank === 1)
+    if (!best) return null
+    const pos = ad.cards.length === 3 ? ['左', '中', '右'][best.index] : String(best.index + 1)
+    return {
+      family: ad.family ? (ADAPT_FAMILY[ad.family] ?? ad.family) : '选项决策',
+      pos,
+      name: best.name ?? best.id ?? '选项',
+      share: best.share != null ? Math.round(best.share * 100) : null,
+      badge: ENGINE_BADGES[ad.engine],
+    }
+  })
 </script>
 
-{#if a && (act || reason)}
-  <div class="advice" class:off={!act} title="商店建议来自 garrison-rl（作者 CarlosDJY）的模型，只按单人规程训练过，仅供参考">
-    <Icon name={act ? 'magic' : 'warn'} size={13} />
-    {#if act}
-      <span class="k">建议</span>
-      <b>{label}</b>
-      {#if share !== null}<span class="p">把握 {share}%</span>{/if}
-    {:else}
-      <span class="r">商店建议：{reason}</span>
+{#if adaptTop && !act}
+  <div class="advice" title={`选项推荐来自 ${adaptTop.badge} 推理引擎，仅供参考`}>
+    <div class="main">
+      <Icon name="magic" size={13} />
+      <span class="k">{adaptTop.family}</span>
+      <b>{adaptTop.pos} · {adaptTop.name}</b>
+      <span class="tag">{adaptTop.badge}</span>
+      {#if adaptTop.share !== null}<span class="p">推荐度 {adaptTop.share}%</span>{/if}
+    </div>
+  </div>
+{:else if a && (act || reason)}
+  <div class="advice" class:off={!act} title={tooltip}>
+    <div class="main">
+      <Icon name={act ? 'magic' : 'warn'} size={13} />
+      {#if act}
+        <span class="k">建议</span>
+        <b>{label}</b>
+        {#if engineBadge && field.plan?.goal === 'alphaark'}<span class="board-hint">站位已标在下方棋盘</span>{/if}
+        {#if engineBadge}<span class="tag">{engineBadge}</span>{/if}
+        {#if share !== null}<span class="p">把握 {share}%</span>{/if}
+      {:else}
+        <span class="r">商店建议：{reason}</span>
+        {#if engineBadge}<span class="tag off">{engineBadge}</span>{/if}
+      {/if}
+    </div>
+    {#if alts.length > 0}
+      <div class="alts">
+        {#each alts as c, i (`${i}:${c.kind}:${c.label}`)}
+          <span class="alt">{c.label} {Math.round(c.share * 100)}%</span>
+        {/each}
+      </div>
     {/if}
   </div>
 {/if}
 
 <style>
   .advice {
+    flex: none;
     display: flex;
-    align-items: center;
-    gap: 6px;
-    margin: 4px 12px 0;
+    flex-direction: column;
+    gap: 3px;
+    margin: 6px 10px 0;
     padding: 6px 10px;
     border: 1px solid var(--mint);
     border-radius: 4px;
+    background: var(--bg-1);
     color: var(--fg-1);
     font-size: 12px;
     line-height: 1.4;
+  }
+  .main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 3px 6px;
+    min-width: 0;
   }
   .advice :global(svg) {
     flex: none;
@@ -74,18 +153,56 @@
     color: var(--fg-3);
   }
   .k {
+    flex: none;
     color: var(--fg-3);
   }
   b {
     color: var(--mint);
     font-weight: 600;
+    min-width: 0;
+    word-break: break-word;
+  }
+  .tag {
+    flex: none;
+    padding: 0 5px;
+    border-radius: 3px;
+    background: var(--bg-2);
+    color: var(--fg-3);
+    font-size: 10px;
+    line-height: 1.5;
+  }
+  .tag.off {
+    margin-left: auto;
+  }
+  .board-hint {
+    flex: none;
+    padding: 0 5px;
+    border: 1px solid color-mix(in srgb, var(--mint) 60%, transparent);
+    border-radius: 3px;
+    color: var(--mint);
+    background: color-mix(in srgb, var(--mint) 12%, transparent);
+    font-size: 10px;
+    line-height: 1.5;
   }
   .p {
+    flex: none;
     margin-left: auto;
     color: var(--fg-3);
     font-variant-numeric: tabular-nums;
   }
   .r {
     min-width: 0;
+  }
+  .alts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    padding-left: 19px;
+    color: var(--fg-3);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+  }
+  .alt {
+    white-space: nowrap;
   }
 </style>

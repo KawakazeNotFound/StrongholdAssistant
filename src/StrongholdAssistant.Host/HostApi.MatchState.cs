@@ -7,7 +7,7 @@ namespace StrongholdAssistant.Host;
 public sealed partial class HostApi
 {
     // 保存扫描器已有的休整期读数；取快照时无需访问游戏。
-    private sealed record RestReading(EconomyReading Economy, (int Slot, string Name, int Price)[] Cards, int[] Empty)
+    private sealed record RestReading(EconomyReading Economy, (int Slot, string Name, int Price, bool PriceKnown)[] Cards, int[] Empty, bool IsPromoOffer = false)
     {
         public int[] Purchased { get; init; } = [];
     }
@@ -87,7 +87,7 @@ public sealed partial class HostApi
         var cards = new MatchState().Shop;
         foreach (int slot in rest?.Empty ?? []) cards[slot] = new() { Bought = BoolFact(true) };
         foreach (int slot in rest?.Purchased ?? []) cards[slot] = new() { Bought = BoolFact(true, "inferred") };
-        foreach (var (slot, name, price) in rest?.Cards ?? [])
+        foreach (var (slot, name, price, priceKnown) in rest?.Cards ?? [])
         {
             bool op = ops.TryGetValue(name, out var row);
             bool item = !op && items.TryGetValue(name, out row);
@@ -100,7 +100,7 @@ public sealed partial class HostApi
             var card = new MatchCard { Card = MatchFact<MatchEntity?>.Of(Entity(name)),
                 Kind = TextFact(op ? "operator" : item ? "equipment" : null, "inferred"),
                 Tier = NumberFact(tier, "inferred"),
-                Price = NumberFact(price > 0 ? price : null), Bought = BoolFact(false) };
+                Price = NumberFact(priceKnown || price > 0 ? price : null), Bought = BoolFact(false) };
             cards[slot] = card;
         }
         var kinds = Catalog.GetProperty("covenants").EnumerateArray().ToDictionary(
@@ -129,11 +129,11 @@ public sealed partial class HostApi
                 p => p.Key, p => p.Value.Select(n => Entity(n)).ToArray())),
             Covenants = ListFact(covenants.Length == 0 ? null : covenants),
             Hp = NumberFact(!covered.HasValue && hp?.Round == round ? hp?.Hp : null),
-            Money = NumberFact(covered.HasValue ? covered.Value.Money : rest is null ? economy?.Money : rest.Economy.Money),
-            Level = NumberFact(rest is null ? economy?.Level : rest.Economy.Level),
+            Money = NumberFact(covered.HasValue ? covered.Value.Money : rest?.Economy.Money ?? economy?.Money),
+            Level = NumberFact(rest?.Economy.Level ?? economy?.Level),
             Frozen = BoolFact(rest?.Economy.Frozen), RefreshCost = NumberFact(rest?.Economy.RefreshCost),
             UpgradeProgress = NumberFact(rest?.Economy.UpgradeProgress),
-            UpgradeCost = NumberFact(rest is null ? economy?.UpgradeCost : rest.Economy.UpgradeCost),
+            UpgradeCost = NumberFact(rest?.Economy.UpgradeCost ?? economy?.UpgradeCost),
             Units = ListFact(field?.Units.Select(Unit).ToArray(), inferred ? "inferred" : "read"), Shop = cards };
     }
 }

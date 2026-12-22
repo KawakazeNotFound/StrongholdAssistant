@@ -11,21 +11,66 @@ public sealed partial class FieldReader
     private readonly Dictionary<FieldCell, (double X, double Y)> _spriteFeet = [];
     private readonly Dictionary<FieldCell, FieldSpriteGeometry> _cellGeometry = [];
     private FieldFrameGeometry? _frameGeometry;
-    private FieldBadge? ReadCovenantBadge(Pixels pixels, Mat image, int width, int height,
-        double cx, double cy, double badgeScale)
+    private FieldBadge? ReadCovenantBadge(Pixels pixels, Pixels bodyPixels, Mat image, FieldCell cell, int width, int height,
+        double cx, double cy, double badgeScale, bool highGround)
     {
-        var bounds = SpriteBounds(cx * 1920 / width + 35 * badgeScale, cy * 1080 / height + 112 * badgeScale, false);
+        double scale = width / 1920d;
+        double lift = highGround ? 26 * scale : 0;
+        double footX = cx * 1920 / width + 35 * badgeScale;
+        double footY = (cy - lift) * 1080 / height + 112 * badgeScale;
+        var bounds = SpriteBounds(footX, footY, false);
         if (!CoversSprite(image, bounds)) return null;
         using var crop = new Mat(image, bounds);
+        var candidates = _occupancyModel.Value.LikelyOperators(crop).ToArray();
         FieldBadge? best = null;
-        foreach (var candidate in _occupancyModel.Value.LikelyOperators(crop))
+        foreach (var candidate in candidates)
         {
             int tier = _operatorTiers.FirstOrDefault(o => o.Name == candidate.Name).Tier;
             if (tier == 0) continue;
             var badge = ReadBadge(pixels, width, height, cx, cy, true, tier, candidate.Score >= .8 ? .49 : .66);
             if (badge is not null && (best is null || badge.Score > best.Score)) best = badge;
         }
-        return best;
+        if (best is not null) return best;
+
+        var patch = CropSprite(image, footX, footY, false);
+        if (patch is null) return null;
+        patch = patch with { Geometry = _cellGeometry[cell] with { BadgeFootX = footX, BadgeFootY = footY } };
+        patch = patch with { TemplateRegion = CropTemplateSprite(image, patch) };
+        _summonOperatorMatcher ??= new(_operatorPackage);
+
+        // 残缺角标下框仍清晰时，用模板匹配确认对应阶数（不依赖被盟约栏压偏的模型首要候选）。
+        double bestSpriteScore = 0;
+        for (int tier = 1; tier <= 6; tier++)
+        {
+            var badge = ReadBadge(pixels, width, height, cx, cy, true, tier, minimum: .49, minimumRim: .78);
+            if (badge is null) continue;
+            var match = _summonOperatorMatcher.MatchCellWidth(patch, tier,
+                _operatorTiers.Where(o => o.Tier == tier).Select(o => o.Name).ToArray());
+            if (match.Candidates.FirstOrDefault() is not { Score: >= .54 } top || match.Gap < .14) continue;
+            if (top.Score > bestSpriteScore) { bestSpriteScore = top.Score; best = badge; }
+        }
+        if (best is not null) return best;
+
+        // 角标完全被盟约圆环遮盖时，仅在三段身体轮廓与身体模型均显著高于空格后按模板定阶。
+        if (candidates.FirstOrDefault()?.Score is not >= .65) return null;
+        double bx = cx * 1920 / width, by = (cy - lift) * 1080 / height;
+        int e55 = EdgeBand(bodyPixels, bx, by, 55, 1920, 1080, 1);
+        int e75 = EdgeBand(bodyPixels, bx, by, 75, 1920, 1080, 1);
+        int e95 = EdgeBand(bodyPixels, bx, by, 95, 1920, 1080, 1);
+        if (e55 < 45 || e75 < 45 || e95 < 45) return null;
+        int bestTier = 0;
+        double bestMatch = 0;
+        for (int tier = 1; tier <= 6; tier++)
+        {
+            var match = _summonOperatorMatcher.MatchCellWidth(patch, tier,
+                _operatorTiers.Where(o => o.Tier == tier).Select(o => o.Name).ToArray());
+            if (match.Candidates.FirstOrDefault() is { } top && top.Score > bestMatch)
+            {
+                bestMatch = top.Score;
+                bestTier = tier;
+            }
+        }
+        return bestTier == 0 ? null : new FieldBadge(cx, cy - lift, bestTier, bestMatch, 44 * scale);
     }
 
     private bool HasModelBodyEvidence(Mat image, FieldCell cell, FieldBadge badge)

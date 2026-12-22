@@ -76,10 +76,16 @@ public static class GameUiScale
         for (int p = (int)(218 * scale); p <= (int)(246 * scale); p++)
         {
             double score = 0;
-            // 六格中剩下的实卡可能并不相邻。把相隔整数个卡距的竖边都计入得分。
+            int count = 0;
+            // 六格中剩下的实卡可能并不相邻。把相隔整数个卡距的竖边都计入得分，并按样本数归一化以消除对短卡距的结构偏置。
             for (int gap = 1; gap < 6; gap++)
                 for (int x = left; x < right - gap * p; x++)
+                {
                     score += edges[x] * edges[x + gap * p];
+                    count++;
+                }
+            if (count == 0) continue;
+            score /= count;
             if (score <= best) continue;
             best = score;
             pitch = p;

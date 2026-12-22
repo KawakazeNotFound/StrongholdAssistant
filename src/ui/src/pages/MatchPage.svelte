@@ -13,7 +13,6 @@
   import LineupCard from '../components/LineupCard.svelte'
   import Icon from '../components/Icon.svelte'
   import EconomyBar from '../components/EconomyBar.svelte'
-  import ShopAdviceBar from '../components/ShopAdviceBar.svelte'
   import FieldBoard from '../components/FieldBoard.svelte'
   import StrategyGrid from '../components/StrategyGrid.svelte'
   import ErrorNote from '../components/ErrorNote.svelte'
@@ -128,6 +127,7 @@
   // 机变推荐（任务 373）：按画面从左到右列卡，推荐的那张亮起来；认不出的卡占位不排名。没有推荐（模型没过关、认不出）时整块不显示
   const adapt = $derived(m.adaptAdvice)
   const ADAPT_FAMILY = { bounty: '悬赏决策', supply: '道具补给', shop: '机密商店', tactic: '战术决策' } as const
+  const adaptIsAlphaArk = $derived(!!adapt?.engine?.startsWith('alphaark'))
   const adaptPos = (i: number, n: number) => (n === 3 ? ['左', '中', '右'][i] : String(i + 1))
   const adaptAvg = $derived.by(() => {
     const r = adapt?.cards.filter((c) => c.clearRate !== null).map((c) => c.clearRate!) ?? []
@@ -226,7 +226,6 @@
 
 {#snippet bInfo()}
   <EconomyBar />
-  <ShopAdviceBar />
   {#if m.awaitingDetail}
     <div class="solo-guide">
       <div class="sg-h">单人模式 · 开局页不识别</div>
@@ -349,32 +348,47 @@
 {/snippet}
 
 {#snippet bAdapt()}
-  {#if adapt?.status === 'ok'}
+  {#if adapt?.status === 'ok' || (adapt?.status === 'unavailable' && adaptIsAlphaArk)}
     <div class="advice adapt">
       <div class="ah">
-        <b>机变推荐</b><span>第 {adapt.round} 回合{adapt.family ? ` · ${ADAPT_FAMILY[adapt.family]}` : ''} · {basisText(adapt.basis)}</span>
+        <b>机变推荐</b>
+        <span>{adapt.round > 0 ? `第 ${adapt.round} 回合` : '回合待确认'}{adapt.family ? ` · ${ADAPT_FAMILY[adapt.family]}` : ''} · {adaptIsAlphaArk ? adapt.basis : basisText(adapt.basis)}</span>
       </div>
-      {#each adapt.cards as c (c.index)}
-        <div class="arow" class:best={c.rank === 1} class:unk={c.rank === null}>
-          <i class="no" title="画面上的位置">{adaptPos(c.index, adapt.cards.length)}</i>
+      {#if adapt.status === 'unavailable'}
+        <div class="arow unk">
           <div class="an">
-            <b>{c.name ?? '没认出这张卡'}{#if c.rank === 1}<em class="pick">推荐</em>{/if}</b>
-            {#if c.desc}<span class="ad">{c.desc}</span>{/if}
+            <span class="ad">{adapt.reason ?? '暂时无法给出选项推荐'}</span>
           </div>
-          {#if c.clearRate !== null}
-            <div class="av">
-              <b>{pct(c.clearRate)}</b><em>预计通关 · {diff(c.clearRate - adaptAvg)}</em>
-              {#if c.reachedRound !== null}<span>撑到第 {c.reachedRound.toFixed(1)} 回合</span>{/if}
-            </div>
-          {/if}
         </div>
-      {/each}
+      {:else}
+        {#each adapt.cards as c (c.index)}
+          <div class="arow" class:best={c.rank === 1} class:unk={c.rank === null}>
+            <i class="no" title="画面上的位置">{adaptPos(c.index, adapt.cards.length)}</i>
+            <div class="an">
+              <b>{c.name ?? '没认出这张卡'}{#if c.rank === 1}<em class="pick">推荐</em>{/if}</b>
+              {#if c.desc}<span class="ad">{c.desc}</span>{/if}
+            </div>
+            {#if c.share != null}
+              <div class="av">
+                <b>{pct(c.share)}</b><em>推荐度</em>
+              </div>
+            {:else if c.clearRate !== null}
+              <div class="av">
+                <b>{pct(c.clearRate)}</b><em>预计通关 · {diff(c.clearRate - adaptAvg)}</em>
+                {#if c.reachedRound !== null}<span>撑到第 {c.reachedRound.toFixed(1)} 回合</span>{/if}
+              </div>
+            {/if}
+          </div>
+        {/each}
+      {/if}
       <button class="why" onclick={() => (adaptWhy = !adaptWhy)}>
         <Icon name={adaptWhy ? 'arrowUp' : 'arrowDown'} size={12} />怎么估的
       </button>
       {#if adaptWhy}
         <ul class="wl" transition:slide={sl}>
-          <li>「预计通关」后面是比这几张卡的平均高或低多少</li>
+          {#if !adaptIsAlphaArk}
+            <li>「预计通关」后面是比这几张卡的平均高或低多少</li>
+          {/if}
           {#each adapt.assumptions as t (t)}<li>{t}</li>{/each}
         </ul>
       {/if}

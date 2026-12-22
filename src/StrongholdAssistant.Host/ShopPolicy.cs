@@ -5,14 +5,17 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 namespace StrongholdAssistant.Host;
 
-internal sealed record ShopAction(string Kind, int? ShopSlot = null, string? TargetId = null);
+internal sealed record ShopAction(string Kind, int? ShopSlot = null, string? TargetId = null, string? Label = null);
 internal sealed record ShopPreference(double TopShare, double? LogitGap, int LegalCount);
+internal sealed record ShopAdviceCandidate(string Kind, string Label, double Share);
 internal sealed record ShopAdvice(long StateRevision, string ModelId, string Status, string[] MissingInputs,
-    ShopAction? Action, ShopPreference? Preference);
+    ShopAction? Action, ShopPreference? Preference, double? Value = null, ShopAdviceCandidate[]? Candidates = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] ASPAssistant.Core.Placement.PlacementMove[]? Moves = null);
 
 internal sealed record ShopContext(int? InitialHp, string? Main, string? Second,
     int Actions = 0, int Buys = 0, int Refreshes = 0, int? DeployCap = null, int?[]? Losses = null, int?[]? Leaks = null,
-    int? EquipmentSlot = null, bool RoundActionsComplete = false);
+    int? EquipmentSlot = null, bool RoundActionsComplete = false, int Sells = 0, int? FreeRefreshCount = null,
+    bool IsPromoOffer = false);
 
 internal sealed class ShopObservation
 {

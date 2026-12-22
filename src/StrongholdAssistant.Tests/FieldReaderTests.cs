@@ -253,4 +253,95 @@ public sealed class FieldReaderTests(EnemyRecognitionFixture fixture)
         Assert.True(known.Length < 28);
     }
 
+    [Fact]
+    public async Task ReadBadgeCoversLiftGapBetweenGroundAndHighGround()
+    {
+        var reader = await Reader();
+        using var tier1 = new Bitmap(Path.Combine(Data, "field", "tier-1.png"));
+        using var frame = new Bitmap(1920, 1080);
+        reader.ReadCells(frame, null, true);
+        var cell = new FieldCell("board", 3, 1);
+        var anchor = reader.OverlayGeometry!.Anchors[cell];
+        // UI 100% 角标 (44px) 在 BadgeScale 退回 1.0 时相对锚点上移约 12px，曾落在 lift=0(±9) 与 lift=26(±9) 的死角内。
+        int cx = (int)Math.Round(anchor.X * 1920);
+        int cy = (int)Math.Round(anchor.Y * 1080) - 12;
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.Clear(Color.FromArgb(40, 40, 40));
+            g.DrawImage(tier1, new Rectangle(cx - 22, cy - 22, 44, 44));
+            // 在角标下方补一段高对比度身体边缘以通过 HasUnitEvidence。
+            using var pen = new Pen(Color.White, 2);
+            for (int x = cx + 18; x < cx + 65; x += 6) g.DrawLine(pen, x, cy + 52, x, cy + 78);
+        }
+        var cells = reader.ReadCells(frame, null, true);
+        Assert.Equal(1, cells[cell]);
+    }
+
+    [Fact]
+    public async Task ReadBadgeDetectsLowerTier1UnderCovenantBarWhenRimIsClear()
+    {
+        var reader = await Reader();
+        using var tier1 = new Bitmap(Path.Combine(Data, "field", "tier-1.png"));
+        using var frame = new Bitmap(1920, 1080);
+        reader.ReadCells(frame, null, true);
+        var cell = new FieldCell("board", 4, 0);
+        var emptyCell = new FieldCell("board", 3, 0);
+        var anchor = reader.OverlayGeometry!.Anchors[cell];
+        int cx = (int)Math.Round(anchor.X * 1920);
+        int cy = (int)Math.Round(anchor.Y * 1080);
+        Assert.True(cy < 180);
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.Clear(Color.FromArgb(40, 40, 40));
+            g.DrawImage(tier1, new Rectangle(cx - 22, cy - 22, 44, 44));
+            // 模拟盟约栏压暗上半框并在左框叠亮弧（导致 eL 为负但下框清晰）。
+            using var dim = new SolidBrush(Color.FromArgb(140, 30, 34, 34));
+            g.FillRectangle(dim, cx - 22, cy - 22, 44, 22);
+            using var ring = new SolidBrush(Color.FromArgb(200, 220, 230, 230));
+            g.FillRectangle(ring, cx - 22, cy - 6, 6, 12);
+            using var pen = new Pen(Color.White, 2);
+            for (int x = cx + 18; x < cx + 65; x += 6) g.DrawLine(pen, x, cy + 52, x, cy + 78);
+        }
+        var cells = reader.ReadCells(frame, null, true);
+        Assert.Equal(1, cells[cell]);
+        Assert.Equal(0, cells[emptyCell]);
+    }
+
+    [Fact]
+    public async Task ReadBadgeUsesLowerHalfAfterHighGroundLiftOnRow0()
+    {
+        var reader = await Reader();
+        using var tier1 = new Bitmap(Path.Combine(Data, "field", "tier-1.png"));
+        using var frame = new Bitmap(1920, 1080);
+        // 展开态关闭时 (shopVisible=false)，UI 100% (44px) 缩放后首排地面锚点约 y=222 (>200)；高台抬升 26px 后角标中心约 y=196 (<200)。
+        reader.ReadCells(frame, null, false);
+        var cell = new FieldCell("board", 1, 0);
+        var refCell = new FieldCell("board", 3, 2);
+        var emptyCell = new FieldCell("board", 4, 0);
+        var rawAnchor = reader.OverlayGeometry!.Anchors[cell];
+        var refAnchor = reader.OverlayGeometry!.Anchors[refCell];
+        const double badgeScale = 38d / 34d;
+        int refX = (int)Math.Round(refAnchor.X * 1920 - 35 * (badgeScale - 1));
+        int refY = (int)Math.Round(refAnchor.Y * 1080 - 112 * (badgeScale - 1));
+        int cx = (int)Math.Round(rawAnchor.X * 1920 - 35 * (badgeScale - 1));
+        int cy = (int)Math.Round(rawAnchor.Y * 1080 - 112 * (badgeScale - 1)) - 26;
+        Assert.True(cy + 26 > 200 && cy < 200);
+        using (var g = Graphics.FromImage(frame))
+        {
+            g.Clear(Color.FromArgb(40, 40, 40));
+            // 放置一枚未被遮挡的 44px 参照角标以触发真实 UI 100% BadgeScale。
+            g.DrawImage(tier1, new Rectangle(refX - 22, refY - 22, 44, 44));
+            g.DrawImage(tier1, new Rectangle(cx - 22, cy - 22, 44, 44));
+            // 模拟盟约栏遮住高台首排角标上半框。
+            using var bar = new SolidBrush(Color.FromArgb(255, 28, 32, 32));
+            g.FillRectangle(bar, 0, 0, 1920, cy - 2);
+            using var pen = new Pen(Color.White, 2);
+            for (int x = refX + 18; x < refX + 65; x += 6) g.DrawLine(pen, x, refY + 52, x, refY + 78);
+            for (int x = cx + 18; x < cx + 65; x += 6) g.DrawLine(pen, x, cy + 52, x, cy + 78);
+        }
+        var cells = reader.ReadCells(frame, null, false);
+        Assert.Equal(1, cells[cell]);
+        Assert.Equal(1, cells[refCell]);
+        Assert.Equal(0, cells[emptyCell]);
+    }
 }

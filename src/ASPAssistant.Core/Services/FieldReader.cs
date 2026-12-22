@@ -391,9 +391,11 @@ public sealed partial class FieldReader : IDisposable
         {
             var p = anchors[cell];
             var badge = ReadBadge(px, bitmap.Width, bitmap.Height, p.X, p.Y, cell.Zone == "board");
-            // 首排被盟约栏遮住时，用可见的身体缩小阶数候选，再回到原图验证角标。
-            if (badge is null && cell is { Zone: "board", Row: 0 } && p.Y < 180 * width / 1920)
-                badge = ReadCovenantBadge(px, spriteImage, bitmap.Width, bitmap.Height, p.X, p.Y, badgeScale);
+            // 首排被盟约栏遮住时（含高台抬升后的角标），用可见身体缩小阶数候选或验证残缺下框。
+            bool highGround = map is not null && cell.Zone == "board" && map.At(new(cell.Col, cell.Row)) == BoardCellType.High;
+            double row0Lift = highGround ? 26 * width / 1920 : 0;
+            if (badge is null && cell is { Zone: "board", Row: 0 } && p.Y - row0Lift < 200 * width / 1920)
+                badge = ReadCovenantBadge(px, bodyPixels, spriteImage, cell, bitmap.Width, bitmap.Height, p.X, p.Y, badgeScale, highGround);
             if (badge is null) continue;
             double badgeX = badge.X * 1920 / width, badgeY = badge.Y * 1080 / height;
             // 大角标相对人物向左上延伸；整备区多出的 20 像素来自落脚点标定。
@@ -423,22 +425,23 @@ public sealed partial class FieldReader : IDisposable
     }
 
     // 每格分别检查平地和高台的固定位置；角标不再按最近距离分配到其他格。
-    private FieldBadge? ReadBadge(Pixels px, int width, int height, double cx, double cy, bool board, int? supportedTier = null, double minimum = .73)
+    private FieldBadge? ReadBadge(Pixels px, int width, int height, double cx, double cy, bool board,
+        int? supportedTier = null, double minimum = .73, double minimumRim = .72)
     {
         double scale = width / 1920d;
-        // 展开商店时第一排角标与盟约栏重叠，只比较角标下半部。
-        bool lower = board && cy < 180 * scale;
         FieldBadge? best = null;
         foreach (int size in BadgeSizes)
         {
             var templates = _templates.Where(t => t.Size == size && (supportedTier is null || t.Tier == supportedTier)).ToArray();
             int actualSize = Math.Max(10, (int)Math.Round(size * scale));
-            int radius = (int)Math.Ceiling((board ? 9 : 12) * scale);
+            int radius = (int)Math.Ceiling((board ? 13 : 12) * scale);
             int horizontal = (int)Math.Ceiling(12 * scale);
             // 横向扩展按完整的两像素步长进行，保留原搜索窗的粗采样位置。
             horizontal += (horizontal - radius) % 2;
             foreach (int lift in board ? new[] { 0, 26 } : new[] { 0 })
             {
+                // 盟约栏底边在 UI 100% 约 y=190；高台抬升后的首排角标也要走下半框匹配。
+                bool lower = board && cy - lift * scale < 200 * scale;
                 int left = (int)Math.Round(cx) - actualSize / 2;
                 int top = (int)Math.Round(cy - lift * scale) - actualSize / 2;
                 for (int y = Math.Max(0, top - radius); y <= Math.Min(height - actualSize - 1, top + radius); y += 2)
@@ -464,14 +467,20 @@ public sealed partial class FieldReader : IDisposable
                                     {
                                         // 盟约文字可能盖住数字；只在身体模型支持该阶且下框仍清晰时采纳。
                                         if (score < minimum) continue;
-                                        // 下半图为 10×20，最后五行保留底边与两个下角。
-                                        var rim = fine[100..]; Normalize(rim);
-                                        if (Dot(t.Rim, rim) < .72) continue;
+                                        // 下半图为 10×20（全图 20×20），最后五行保留底边与两个下角。
+                                        var rim = lower ? fine[100..] : fine[300..]; Normalize(rim);
+                                        if (Dot(t.Rim, rim) < minimumRim) continue;
                                     }
                                     else if (score < .73)
                                     {
+                                        if (lower && board && t.Tier == 1 && score >= .70)
+                                        {
+                                            // 首排一阶角标贴近盟约栏下沿，左框易被相邻盟约圆环压亮；下框清晰时仍可确认。
+                                            var rim = fine[100..]; Normalize(rim);
+                                            if (Dot(t.Rim, rim) < .78) continue;
+                                        }
                                         // 一阶细竖线的外框会被邻格小人挡住一角；两侧亮边均清晰时允许轻微缺损。
-                                        if (score < .71 || !board || lower || t.Tier != 1
+                                        else if (score < .71 || !board || lower || t.Tier != 1
                                             || px.Gray(xx + outer, yy + mid) - px.Gray(xx + inner, yy + mid) < 30
                                             || px.Gray(xx + actualSize - outer - 1, yy + mid) - px.Gray(xx + actualSize - inner - 1, yy + mid) < 30) continue;
                                     }
@@ -497,21 +506,23 @@ public sealed partial class FieldReader : IDisposable
         return border >= 19 && ink >= 12;
     }
 
+    private static int EdgeBand(Pixels px, double badgeX, double badgeY, int top, double width, double height, double scale)
+    {
+        int edges = 0;
+        for (int row = top; row < top + 20; row += 2)
+            for (int col = 18; col < 65; col += 2)
+            {
+                int x = (int)(badgeX + col * scale), y = (int)(badgeY + row * scale);
+                int x2 = x + Math.Max(1, (int)Math.Round(2 * scale));
+                if (x >= 0 && y >= 0 && x2 < width && y < height && Math.Abs(px.Gray(x, y) - px.Gray(x2, y)) > 32) edges++;
+            }
+        return edges;
+    }
+
     private static bool HasUnitEvidence(Pixels px, FieldBadge badge, double width, double height, bool board)
     {
         double scale = width / 1920;
-        int Edges(int top)
-        {
-            int edges = 0;
-            for (int row = top; row < top + 20; row += 2)
-                for (int col = 18; col < 65; col += 2)
-                {
-                    int x = (int)(badge.X + col * scale), y = (int)(badge.Y + row * scale);
-                    int x2 = x + Math.Max(1, (int)Math.Round(2 * scale));
-                    if (x2 < width && y < height && Math.Abs(px.Gray(x, y) - px.Gray(x2, y)) > 32) edges++;
-                }
-            return edges;
-        }
+        int Edges(int top) => EdgeBand(px, badge.X, badge.Y, top, width, height, scale);
         int body = Edges(55);
         // 棋盘人物的密集轮廓可能偏上（如黑键），检查相邻的上下两段身体，沿用原门槛。
         if (body < 22)

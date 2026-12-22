@@ -51,4 +51,25 @@ public sealed class CovenantBarReaderTests(EnemyRecognitionFixture fixture, ITes
         Assert.All(diagnostics, d => Assert.Null(d.Rejection));
         Assert.All(diagnostics.SelectMany(d => d.DigitMargins), margin => Assert.True(margin >= .025));
     }
+
+    [Fact]
+    public async Task ReadsTerminalMintGreenRingsWithSameAccuracyAsClosureBlue()
+    {
+        using var source = new Bitmap(Path.Combine(AppContext.BaseDirectory, "TestData", "covenant-bar-1200.png"));
+        using var terminal = new Bitmap(source.Width, source.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        // Recolor Closure blue ring pixels (B > G) to measured Terminal mint-teal ring RGB (R~27..34, G~201..206, B~160..163).
+        for (int y = 0; y < source.Height; y++)
+            for (int x = 0; x < source.Width; x++)
+            {
+                var p = source.GetPixel(x, y);
+                terminal.SetPixel(x, y,
+                    p.B > 100 && p.B > p.R * 1.4 && p.B > p.G * 1.05
+                        ? Color.FromArgb(Math.Min((int)p.R, 34), Math.Max((int)p.B, 140), (int)(Math.Max((int)p.B, 140) * 0.80))
+                        : p);
+            }
+        var expected = await Reader().ReadBarAsync(source);
+        var actual = await Reader().ReadBarAsync(terminal);
+        Assert.False(actual.Skipped);
+        Assert.Equal(expected.Items, actual.Items);
+    }
 }

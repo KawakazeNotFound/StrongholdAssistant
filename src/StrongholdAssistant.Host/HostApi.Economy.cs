@@ -113,6 +113,7 @@ public sealed partial class HostApi
     internal void ObserveEconomy(EconomyReading reading)
     {
         ObserveFieldPhase(reading);
+        (AdaptReading Page, MatchState State, int Round, int Generation)? pendingAlphaArk = null;
         lock (_historyGate)
         {
             if (!reading.IsRest || reading.Round is not (>= 1 and <= 20))
@@ -146,7 +147,10 @@ public sealed partial class HostApi
                 if (_pendingAdapt is { } page)
                 {
                     _pendingAdapt = null;
-                    PublishAdaptAdvice(BuildAdaptAdvice(GetMatchState(), page, round));
+                    if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                        pendingAlphaArk = (page, GetMatchState(), round, _matchReadingGeneration);
+                    else
+                        PublishAdaptAdvice(BuildAdaptAdvice(GetMatchState(), page, round));
                 }
                 if (Match.AdaptAdvice is { } advice && advice.Round != round)
                 {
@@ -171,12 +175,28 @@ public sealed partial class HostApi
             string now = DateTimeOffset.UtcNow.ToString("O");
             UpdateHistoryRound(round, _startMoney, now);
             // TODO(design): 协议 round/money 必填；任一未读到时保留最近一次完整读数，待确认是否改为可空。
-            if (reading.Money is not { } money) return;
-            bool roundChanged = Match.Economy?.Round != round;
-            Match = Match with { Economy = PredictCurrent(new(round, money, _startMoney, reading.Level,
-                reading.UpgradeCost, now, null, 0, Match.Economy?.Incomes ?? [], null, "none")) };
-            if (roundChanged) RecomputeTracking();
-            Changed?.Invoke("match", Match);
+            if (reading.Money is { } money)
+            {
+                bool roundChanged = Match.Economy?.Round != round;
+                int? level = reading.Level ?? (roundChanged ? null : Match.Economy?.Level);
+                int? upgradeCost = reading.UpgradeCost ?? (roundChanged ? null : Match.Economy?.UpgradeCost);
+                Match = Match with { Economy = PredictCurrent(new(round, money, _startMoney, level,
+                    upgradeCost, now, null, 0, Match.Economy?.Incomes ?? [], null, "none")) };
+                if (roundChanged) RecomputeTracking();
+                Changed?.Invoke("match", Match);
+            }
+        }
+        if (pendingAlphaArk is { } pending)
+        {
+            _ = Task.Run(() =>
+            {
+                var advice = BuildAdaptAdvice(pending.State, pending.Page, pending.Round);
+                lock (_historyGate)
+                {
+                    if (pending.Generation == _matchReadingGeneration && _observedRound == pending.Round)
+                        PublishAdaptAdvice(advice);
+                }
+            });
         }
     }
 

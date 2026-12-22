@@ -160,6 +160,7 @@ public class OcrScannerService : IDisposable
     public Action<byte[], EconomyReading>? CollectionEnemyPanel { get; set; }
     public Func<DateTimeOffset, Task>? CollectionScanCompleted { get; set; }
     public bool BoardMainScreenVisible { get; private set; }
+    public bool BoardPromoVisible { get; private set; }
     private byte[]? _boardSurfacePixels;
     private (int, int) _boardSurfaceSize;
     public bool BoardShopVisible => _shopReader.HasVisibleCards;
@@ -380,7 +381,7 @@ public class OcrScannerService : IDisposable
         if (!ManualWaiting && !_pauseBanScreenDetection && ObserveAdaptFrameAsync is { } adapt
             && AdaptReader.TitleVisible(bitmap) && await adapt(screenshot, width, height))
         {
-            BoardMainScreenVisible = BoardDetailVisible = false;
+            BoardMainScreenVisible = BoardDetailVisible = BoardPromoVisible = false;
             _boardSurfacePixels = null;
             BoardFrameReady?.Invoke(null, null);
             PublishShopItems([], false, capturedAt);
@@ -399,7 +400,7 @@ public class OcrScannerService : IDisposable
             _combatRound = null;
             _fingerprint = null;
             _shopReader.ClearFrame();
-            BoardMainScreenVisible = BoardDetailVisible = false;
+            BoardMainScreenVisible = BoardDetailVisible = BoardPromoVisible = false;
             _boardSurfacePixels = null;
             _themeTracker.Observe(null);
             _lastEconomy = new(null, null, null, null, false);
@@ -460,13 +461,23 @@ public class OcrScannerService : IDisposable
         // 开局完整页可能只停一帧，先于棋盘遮挡判定。
         var informationClock = Stopwatch.StartNew();
         bool checkOpening = !hasRoundBadge || _banScreenActive || _informationState.IsConsumed || AwaitingDetail();
+        if (checkOpening && _informationState.IsConsumed && !_banScreenActive && !AwaitingDetail()
+            && BoardShopVisible && _lastEconomy is { IsRest: true, Round: >= 1 } && _fingerprint is { } knownShop)
+        {
+            // Reuse shop fingerprint (~0.7 ms) to skip DetectBanScreenAsync (~550 ms) while open shop cards stay on screen.
+            var fpClock = Stopwatch.StartNew();
+            fingerprint ??= ShopFrameFingerprint.Read(bitmap, theme);
+            fingerprintMs += fpClock.Elapsed.TotalMilliseconds;
+            if (ShopFrameFingerprint.SameNames(knownShop.Names, fingerprint.Names))
+                checkOpening = false;
+        }
         bool opening = checkOpening && await DetectBanScreenAsync(screenshot, width, height, bitmap);
         double informationMs = informationClock.Elapsed.TotalMilliseconds;
         FieldRecognitionTiming.Active?.Record("information", informationMs);
         if (opening || _pauseBanScreenDetection)
         {
             _lastEconomy = null;
-            BoardMainScreenVisible = false;
+            BoardMainScreenVisible = BoardPromoVisible = false;
             _boardSurfacePixels = null;
             UpdateScanInterval(false);
             BoardFrameReady?.Invoke(null, null);
@@ -488,7 +499,7 @@ public class OcrScannerService : IDisposable
         if (fieldSurface.Obscured || confirmation)
         {
             HudObscured?.Invoke();
-            BoardMainScreenVisible = false;
+            BoardMainScreenVisible = BoardPromoVisible = false;
             _boardSurfacePixels = null;
             UpdateScanInterval(false);
             BoardFrameReady?.Invoke(null, null);
@@ -678,7 +689,9 @@ public class OcrScannerService : IDisposable
         bool same = _boardSurfaceSize == (width, height) && _boardSurfacePixels is { } old
             && pixels.Zip(old, (a, b) => Math.Abs(a - b)).Average() < 2;
         if (same) return;
-        BoardMainScreenVisible = await new BoardSurfaceReader(_ocrEngine).IsMainScreenAsync(frame, width, height);
+        var boardSurface = new BoardSurfaceReader(_ocrEngine);
+        BoardMainScreenVisible = await boardSurface.IsMainScreenAsync(frame, image, width, height);
+        BoardPromoVisible = boardSurface.PromoBannerVisible;
         _boardSurfacePixels = pixels; _boardSurfaceSize = (width, height);
     }
 

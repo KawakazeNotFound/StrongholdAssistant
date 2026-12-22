@@ -15,6 +15,7 @@
   import HistoryPage from './pages/HistoryPage.svelte'
   import CollapsedStrip from './components/CollapsedStrip.svelte'
   import EconomyBar from './components/EconomyBar.svelte'
+  import ShopAdviceBar from './components/ShopAdviceBar.svelte'
   import ContextMenu from './components/ContextMenu.svelte'
   import BanPicker from './components/BanPicker.svelte'
   import ImportSheet from './components/ImportSheet.svelte'
@@ -176,6 +177,7 @@
 
 {#snippet body()}
   {#if !app.workbench}<UpdateBar />{/if}
+  {#if app.tab === 'match'}<ShopAdviceBar />{/if}
   <div class="content" class:wb={app.workbench} class:lineup={app.tab === 'lineup'} class:docked={app.workbench && (!!app.detail || !!plaza.viewing || app.tab === 'codex')}>
     <main bind:this={scroller}>
       {#key app.tab}

@@ -79,7 +79,7 @@ public class MuMuExtrasTests
             Assert.NotNull(capture.Capture(Device, (_, args) => args[^1] == "display"
                 ? (0, [], "") : (0, [1], ""), bytes => bytes.Length > 0, out _, Extras));
         Assert.False(created);
-        Assert.Single(logs.Where(line => line.Contains("MuMu extras")));
+        Assert.Single(logs, line => line.Contains("MuMu extras"));
         Assert.Contains($"nemu_get_display_id={display}", logs[0]);
     }
 
@@ -111,5 +111,35 @@ public class MuMuExtrasTests
         calls.Clear();
         Assert.NotNull(capture.Capture(Device, Adb, bytes => bytes.Length > 0, out _, Extras));
         Assert.Equal(new[] { success }, calls);
+    }
+
+    [Theory]
+    [InlineData(@"nx_device\15.0\shell\adb.exe", @"nx_main\sdk\external_renderer_ipc.dll")]
+    [InlineData(@"nx_device\15.0\shell\adb.exe", @"nx_device\15.0\shell\sdk\external_renderer_ipc.dll")]
+    [InlineData(@"nx_device\12.0\shell\adb.exe", @"nx_device\12.0\shell\sdk\external_renderer_ipc.dll")]
+    [InlineData(@"nx_device\16.0\shell\adb.exe", @"nx_device\16.0\shell\sdk\external_renderer_ipc.dll")]
+    public void ResolvesMuMuNx15TopLevelInstallRootEvenWhenShellSdkExists(string relAdb, string expectedRelLibrary)
+    {
+        var topRoot = @"C:\Fake\MuMu Player 12";
+        var adbPath = Path.Combine(topRoot, relAdb);
+        var adbDir = Path.GetDirectoryName(adbPath)!;
+        var shellSdk = Path.Combine(adbDir, "sdk", "external_renderer_ipc.dll");
+        var expectedLib = Path.Combine(topRoot, expectedRelLibrary);
+        var manager = Path.Combine(topRoot, "nx_main", "MuMuManager.exe");
+        var device = new EmulatorDevice("MuMu", adbPath, "127.0.0.1:16448", "{}")
+        {
+            DisplayId = 0,
+            GamePackage = "com.hypergryph.arknights"
+        };
+
+        var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { adbPath, shellSdk, expectedLib, manager };
+        var settings = MuMuExtras.Resolve(device, files.Contains,
+            m => m == manager ? """{"3":{"index":3,"adb_port":16448}}""" : "")!;
+
+        Assert.NotNull(settings);
+        Assert.Equal(topRoot, settings.Path);
+        Assert.Equal(expectedLib, settings.Library);
+        Assert.Equal(3, settings.Index);
+        Assert.Equal(topRoot, JsonNode.Parse(settings.Config)!["extras"]!["mumu"]!["path"]!.GetValue<string>());
     }
 }
