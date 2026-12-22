@@ -125,14 +125,16 @@ public sealed partial class HostApi
     }
 
     public Func<bool>? PromoBannerVisible { get; set; }
+    public Func<bool>? DetailVisible { get; set; }
 
     internal async Task ObserveBoardTurn(byte[] frame, DateTimeOffset at, EconomyReading? economy, bool main, bool visible, IReadOnlyList<ShopItem> shop)
     {
         var cards = visible ? shop.Where(c => c.SlotIndex is >= 0 and <= 5 && c.Name.Length > 0)
             .OrderBy(c => c.SlotIndex).Select(c => (c.SlotIndex, c.Name, c.Price, PriceKnown: c.PriceKnown || c.Price > 0)).ToArray() : [];
         bool promoBanner = PromoBannerVisible?.Invoke() == true;
+        bool detailVisible = DetailVisible?.Invoke() == true;
         bool isPromoOffer = visible && cards.Length is >= 1 and <= 3 && (promoBanner || cards.All(c => c.PriceKnown && c.Price == 0));
-        var rest = main && economy is { IsRest: true }
+        var rest = (main || promoBanner) && economy is { IsRest: true }
             ? new RestReading(economy, cards, visible ? _shopReader?.EmptySlots ?? [] : [], isPromoOffer) : null;
         bool stable;
         lock (_fieldGate)
@@ -140,12 +142,11 @@ public sealed partial class HostApi
             // 截图可能早于刚结束的动作，不能用迟到的旧帧恢复已购卡或原格。
             if (at < _actionsAppliedAt) return;
             bool alphaArk = AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine);
-            // 用户正在点击/拖拽干员或查看干员详情（economy.IsRest == true && !main）：
-            // 冻结当前 _matchRest、建议和推荐摆法，不清空也不推进 _shopStateVersion。
-            if (alphaArk && AdviceMode && economy is { IsRest: true } && !main
+            // 用户正在点击/拖拽干员或查看干员详情（休整期）：
+            // 冻结当前 _matchRest、_alphaArkShopStable、_priorAdviceRest、_countedShop、建议和推荐摆法，不清空也不推进 _shopStateVersion。
+            if (alphaArk && AdviceMode && economy is { IsRest: true } && (detailVisible || (!main && !promoBanner))
                 && (_matchRest?.Economy.Round is null || economy.Round is null || economy.Round == _matchRest.Economy.Round))
             {
-                if (_phase == "rest") SetPhase("unknown", shopTransition: true, clearAdvice: false);
                 return;
             }
             string obsSig = $"{rest?.Economy.Round}|{rest?.Economy.Money}|{string.Join(",", cards.Select(c => $"{c.SlotIndex}:{c.Name}"))}";
@@ -173,8 +174,7 @@ public sealed partial class HostApi
                 && previous.Cards.SequenceEqual(cards) && cards.Length + rest.Empty.Length == 6;
             bool completeFrame = visible && rest.Cards.Length + rest.Empty.Length == 6 && rest.Economy.Money.HasValue
                 && rest.Economy.Level.HasValue && rest.Economy.Frozen.HasValue && rest.Economy.RefreshCost.HasValue;
-            bool alphaArkShopOpen = visible || rest.Empty.Length > 0
-                || (rest.Economy.Level.HasValue && rest.Economy.Money.HasValue);
+            bool alphaArkShopOpen = visible || rest.Empty.Length > 0;
             bool alphaArkCompleteFrame = alphaArkShopOpen && rest.Economy.Round.HasValue
                 && rest.Economy.Money.HasValue && rest.Economy.Level.HasValue;
             if (alphaArk && AdviceMode)

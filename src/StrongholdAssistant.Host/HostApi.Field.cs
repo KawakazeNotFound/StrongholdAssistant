@@ -38,6 +38,8 @@ public sealed partial class HostApi
     private int _fieldReaderGeneration;
     private Task _fieldIdentityWork = Task.CompletedTask;
     private int? _fieldRestRound;
+    private bool _lastDetailVisible;
+    private long _fieldSurfaceGeneration;
     private string? _lastAlphaArkFieldShopKey;
     private int _lastAlphaArkRemainingDeploy = int.MinValue;
     private long _lastAlphaArkFieldScanTicks;
@@ -144,22 +146,36 @@ public sealed partial class HostApi
             economy = economy with { Round = _boardRouteStore.LastRound(Match.Solo, mode.Id) };
         bool alphaArkEngine = AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine);
         int emptyCount = _shopReader?.EmptySlots.Length ?? 0;
-        bool effectiveShopVisible = shopVisible || emptyCount == 6
-            || (alphaArkEngine && (emptyCount > 0 || (economy is { IsRest: true, Level: not null, Money: not null })));
-        bool advice = AdviceMode && adviceSurface && mainScreen
-            && (alphaArkEngine ? effectiveShopVisible : shopVisible)
+        bool effectiveShopVisible = shopVisible || emptyCount == 6 || (alphaArkEngine && emptyCount > 0);
+        bool fieldShopVisible = alphaArkEngine ? effectiveShopVisible : (shopVisible || emptyCount == 6);
+        bool promoBanner = PromoBannerVisible?.Invoke() == true;
+        bool detailVisible = DetailVisible?.Invoke() == true;
+        bool boardSurface = mainScreen || promoBanner;
+        lock (_fieldGate)
+        {
+            if (detailVisible != _lastDetailVisible)
+            {
+                _lastDetailVisible = detailVisible;
+                _fieldSurfaceGeneration++;
+            }
+        }
+        bool advice = AdviceMode && adviceSurface && !detailVisible && boardSurface
+            && fieldShopVisible
             && economy is { IsRest: true };
-        bool alphaArkRest = AdviceMode && adviceSurface && mainScreen && economy is { IsRest: true } && alphaArkEngine;
-        bool alphaArkHoldingDrag = AdviceMode && adviceSurface && alphaArkEngine && economy is { IsRest: true } && !mainScreen;
-        shopVisible |= emptyCount == 6;
-        await ObserveBoardTurn(frame, at, economy, mainScreen, alphaArkEngine ? effectiveShopVisible : shopVisible, shop);
-        if (alphaArkHoldingDrag) return;
+        bool alphaArkRest = AdviceMode && adviceSurface && !detailVisible && boardSurface && economy is { IsRest: true } && alphaArkEngine;
+        bool alphaArkFreeze = AdviceMode && alphaArkEngine && economy is { IsRest: true }
+            && (detailVisible || !adviceSurface || !boardSurface);
+        await ObserveBoardTurn(frame, at, economy, mainScreen, fieldShopVisible, shop);
         // 命令等待首份结果时消费下一张正常扫描的休整帧；自动认人设置可以保持关闭。
         bool requested;
         lock (_fieldGate) requested = _fieldReader != null && _nextField != null && economy is { IsRest: true } && mainScreen;
         if (!advice)
         {
-            if (alphaArkRest)
+            if (alphaArkFreeze)
+            {
+                // 休整期查看详情或拖拽期间保持建议和覆盖层不变，但允许下方继续向 _fieldTracker 输送观测。
+            }
+            else if (alphaArkRest)
             {
                 Volatile.Write(ref _alphaArkShopCurrentlyOpen, false);
                 LeaveAdviceShop(interrupted: true, clearMessage: false);
@@ -175,7 +191,7 @@ public sealed partial class HostApi
         {
             Volatile.Write(ref _alphaArkShopCurrentlyOpen, true);
         }
-        if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice && !alphaArkRest) return;
+        if (!Settings.FieldAuto && !Settings.Collect && !requested && !advice && !alphaArkRest && !alphaArkFreeze) return;
         if ((advice || alphaArkRest) && alphaArkEngine && !Settings.Collect && !requested)
         {
             // Fire AlphaArk immediately without waiting ~2.1s for board/bench OCR.
@@ -199,17 +215,24 @@ public sealed partial class HostApi
             var frameCopy = (byte[])frame.Clone();
             var shopCopy = shop.ToArray();
             long startShopVersion = Volatile.Read(ref _shopStateVersion);
+            long startSurfaceGeneration;
+            lock (_fieldGate) startSurfaceGeneration = _fieldSurfaceGeneration;
             bool scanAdvice = advice;
+            bool scanShopVisible = fieldShopVisible;
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await ReadFieldCoreAsync(frameCopy, at, economy, mainScreen, scanAdvice && shopVisible, shopCopy, false, false, publishField: true, expectedShopVersion: startShopVersion);
+                    await ReadFieldCoreAsync(frameCopy, at, economy, mainScreen, scanShopVisible, shopCopy, false, false,
+                        expectedShopVersion: startShopVersion, expectedSurfaceGeneration: startSurfaceGeneration);
                     if (Volatile.Read(ref _shopStateVersion) != startShopVersion)
                     {
                         Volatile.Write(ref _lastAlphaArkFieldScanTicks, 0);
                         return;
                     }
+                    bool nowFrozen;
+                    lock (_fieldGate) nowFrozen = _fieldSurfaceGeneration != startSurfaceGeneration || _lastDetailVisible;
+                    if (nowFrozen) return;
                     _ = scanAdvice ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
                 }
                 catch (Exception ex)
@@ -220,10 +243,10 @@ public sealed partial class HostApi
             });
             return;
         }
-        if (!await _fieldScanGate.WaitAsync(0)) return;
+        if (_fieldReader is null || !await _fieldScanGate.WaitAsync(0)) return;
         try
         {
-            await ReadFieldCoreAsync(frame, at, economy, mainScreen, shopVisible, shop, false, requested);
+            await ReadFieldCoreAsync(frame, at, economy, mainScreen, fieldShopVisible, shop, false, requested);
             if (advice) _ = UpdateShopAdviceAsync();
         }
         finally { _fieldScanGate.Release(); }
@@ -247,7 +270,7 @@ public sealed partial class HostApi
 
     private async Task ReadFieldCoreAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
         bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, bool force, bool requested = false,
-        bool publishField = false, long? expectedShopVersion = null)
+        long? expectedShopVersion = null, long? expectedSurfaceGeneration = null)
     {
         var collectionClock = Settings.Collect ? System.Diagnostics.Stopwatch.StartNew() : null;
         var capturedEconomy = economy;
@@ -277,11 +300,12 @@ public sealed partial class HostApi
         _fieldIdentityWork = Task.Run(() =>
         {
             FieldState? changed = null;
-            bool publish = Settings.FieldAuto || force || publishField;
+            bool publish = Settings.FieldAuto || force;
             lock (_fieldGate)
             {
                 if (generation != _fieldGeneration || at < _actionsAppliedAt
-                    || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)) return;
+                    || (expectedShopVersion.HasValue && Volatile.Read(ref _shopStateVersion) != expectedShopVersion.Value)
+                    || (expectedSurfaceGeneration.HasValue && _fieldSurfaceGeneration != expectedSurfaceGeneration.Value)) return;
                 if (observation.MainScreen && observation.IsRest && (publish || requested)) _inferredState = null;
                 _fieldTracker.ConfigureCandidatePool(match.BannedOperators, match.CustomPicks is null ? null : custom);
                 _fieldTracker.SeedRoster(strategy, custom, observation.Round, at);

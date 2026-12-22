@@ -52,6 +52,7 @@ public sealed partial class HostApi
 
     private void SchedulePlacementCore(bool force)
     {
+        if (AdviceMode && AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine)) return;
         if (!Settings.FieldAuto && !force) return;
         var field = Field;
         var round = force ? field?.Round : Match.Economy?.Round;
@@ -146,42 +147,53 @@ public sealed partial class HostApi
         lock (_placementGate)
         {
             if (generation != _placementGeneration) return;
-            _placement = result is not null && Field is { } latest && latest.UpdatedAt != result.BasedOn
-                ? result with { BasedOn = latest.UpdatedAt } : result;
-            result = _placement;
+            _placement = result;
         }
         NotifyPlacement(result);
         published?.Invoke();
     }
 
-    internal void PublishAlphaArkPlacement(PlacementMove[] moves, string label)
+    internal void PublishAlphaArkPlacement(PlacementMove[] moves, string label, long? adviceRevision = null)
     {
-        if (Field is not { } field || moves.Length == 0) return;
-        string note = $"由 {ActiveShopModelId} 实时决策生成：{label}";
-        var result = new PlacementResult(field.UpdatedAt, DateTimeOffset.UtcNow.ToString("O"),
-            "alphaark", moves, 0, [], null, null, [note]);
+        if (moves.Length == 0) return;
+        PlacementResult result;
         int generation;
-        lock (_placementGate)
+        lock (_fieldGate)
         {
-            if (_placement is { Goal: "alphaark" } cur && cur.Moves.SequenceEqual(moves) && cur.Assumptions.SequenceEqual([note]))
+            if (adviceRevision.HasValue && (adviceRevision.Value != _shopRevision || _shopClosed))
                 return;
-            _placementStop?.Cancel();
-            generation = ++_placementGeneration;
-            _placementSignature = null;
+            if (_fieldTracker.State is not { } field) return;
+            string note = $"由 {ActiveShopModelId} 实时决策生成：{label}";
+            result = new PlacementResult(field.UpdatedAt, DateTimeOffset.UtcNow.ToString("O"),
+                "alphaark", moves, 0, [], null, null, [note]);
+            lock (_placementGate)
+            {
+                if (_placement is { Goal: "alphaark" } cur && cur.Moves.SequenceEqual(moves) && cur.Assumptions.SequenceEqual([note]))
+                    return;
+                _placementStop?.Cancel();
+                generation = ++_placementGeneration;
+                _placementSignature = null;
+                _placement = result;
+            }
         }
         PublishPlacement(result, generation);
     }
 
-    internal void ClearAlphaArkPlacement()
+    internal void ClearAlphaArkPlacement(long? adviceRevision = null)
     {
         int generation;
-        lock (_placementGate)
+        lock (_fieldGate)
         {
-            if (_placement?.Goal != "alphaark") return;
-            _placementStop?.Cancel();
-            generation = ++_placementGeneration;
-            _placementSignature = null;
-            _placement = null;
+            if (adviceRevision.HasValue && (adviceRevision.Value != _shopRevision || _shopClosed))
+                return;
+            lock (_placementGate)
+            {
+                if (_placement?.Goal != "alphaark") return;
+                _placementStop?.Cancel();
+                generation = ++_placementGeneration;
+                _placementSignature = null;
+                _placement = null;
+            }
         }
         // Route through PublishPlacement so non-UI callers holding _fieldGate dispatch asynchronously via BeginInvoke.
         PublishPlacement(null, generation);

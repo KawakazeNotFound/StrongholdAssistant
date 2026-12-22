@@ -116,6 +116,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
     private string? _activeKey;
     private bool _disposed;
 
+    internal void ClearLayoutCache() => _layoutCache.Clear();
+
     private static AlphaArkRankBuildResult BuildSeatRequest(
         string op,
         int? explicitRound,
@@ -414,7 +416,7 @@ internal sealed class AlphaArkShopPolicy : IDisposable
                     ["kind"] = kind!,
                     ["name"] = cardName!
                 };
-                if (card.Price.Value is int price and > 0)
+                if (card.Price.Value is int price and >= 0)
                     cardObj["price"] = price;
                 shop.Add(cardObj);
                 shopIdxToCardName[alphaIdx] = cardName!;
@@ -651,7 +653,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         Func<JsonObject, JsonElement> callEngine,
         int maxSteps = 12,
         AlphaArkLayoutCache? layoutCache = null,
-        string variant = "")
+        string variant = "",
+        Func<bool>? isStale = null)
     {
         int initialUid = GetActionUid(initialTop);
         string currentKind = GetActionKind(initialTop);
@@ -694,6 +697,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
 
         for (int step = 0; step < maxSteps; step++)
         {
+            if (isStale?.Invoke() == true)
+                return new(null, null, 0, "stale");
             string kind = GetActionKind(currentTop);
             int uid = GetActionUid(currentTop);
             if (uid < 0) break;
@@ -780,6 +785,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
                 break;
             }
 
+            if (isStale?.Invoke() == true)
+                return new(null, null, 0, "stale");
             JsonElement nextRank;
             try { nextRank = callEngine(simReq); }
             catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
@@ -801,6 +808,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
             return new(null, null, 0, stopKind);
 
         var moves = new List<PlacementMove>();
+        if (isStale?.Invoke() == true)
+            return new(null, null, 0, "stale");
         if (built.Map.Length > 0 && simBoard.Count > 0)
         {
             if (ResolveLayoutMoves(simReq, built, callEngine, variant, fieldUid: null, layoutCache) is { Length: > 0 } boardMoves)
@@ -875,7 +884,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         MatchState state,
         ShopContext context,
         IReadOnlyDictionary<string, string> covenantIdToName,
-        IReadOnlyDictionary<string, string>? operatorNameToCharId = null)
+        IReadOnlyDictionary<string, string>? operatorNameToCharId = null,
+        Func<bool>? isStale = null)
     {
         var status = AlphaArkRuntime.CheckStatus(variant, configuredDir);
         if (!status.Available || status.Directory is null)
@@ -898,7 +908,7 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         if (built.Request is null)
             return new(revision, variant, "unavailable", built.MissingInputs.ToArray(), null, null);
 
-        return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: null, _layoutCache);
+        return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: null, _layoutCache, isStale);
     }
 
     public ShopAdvice PredictCollapsedPlacement(
@@ -908,7 +918,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         MatchState state,
         ShopContext context,
         IReadOnlyDictionary<string, string> covenantIdToName,
-        IReadOnlyDictionary<string, string>? operatorNameToCharId = null)
+        IReadOnlyDictionary<string, string>? operatorNameToCharId = null,
+        Func<bool>? isStale = null)
     {
         var status = AlphaArkRuntime.CheckStatus(variant, configuredDir);
         if (!status.Available || status.Directory is null)
@@ -935,8 +946,11 @@ internal sealed class AlphaArkShopPolicy : IDisposable
             if (built.Request is null)
                 return new(revision, variant, "unavailable", built.MissingInputs.Append("shopClosed").Distinct(StringComparer.Ordinal).ToArray(), null, null);
 
-            return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: "结束回合（已标出最终站位）", _layoutCache);
+            return EvaluateRankAdvice(revision, variant, process, built, operatorNameToCharId, endLayoutLabel: "结束回合（已标出最终站位）", _layoutCache, isStale);
         }
+
+        if (isStale?.Invoke() == true)
+            return new(revision, variant, "unavailable", ["stale"], null, null);
 
         // Player still has gold/free refresh (or money unknown): never fabricate an empty shop for op:"rank".
         // Compute op:"layout" only so existing board units keep their recommended positions on the mini-board.
@@ -959,7 +973,8 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         AlphaArkRankBuildResult built,
         IReadOnlyDictionary<string, string>? operatorNameToCharId,
         string? endLayoutLabel,
-        AlphaArkLayoutCache layoutCache)
+        AlphaArkLayoutCache layoutCache,
+        Func<bool>? isStale = null)
     {
         JsonElement rankResult;
         try { rankResult = process.Call(built.Request!); }
@@ -989,7 +1004,9 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         PlacementMove[]? topMoves = null;
         if (topKind is "field" or "bench")
         {
-            var folded = FoldPlacementPlan(ranked[0], built, req => process.Call(req), layoutCache: layoutCache, variant: variant);
+            var folded = FoldPlacementPlan(ranked[0], built, req => process.Call(req), layoutCache: layoutCache, variant: variant, isStale: isStale);
+            if (folded.StopKind == "stale")
+                return new(revision, variant, "unavailable", ["stale"], null, null);
             if (folded.FoldedSteps >= 1 && folded.Label is not null)
             {
                 var (baseAction, _) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: false, layoutCache: layoutCache, variant: variant);
@@ -1007,6 +1024,9 @@ internal sealed class AlphaArkShopPolicy : IDisposable
             if (topKind == "end" && endLayoutLabel is not null && topMoves is { Length: > 0 })
                 topAction = topAction with { Label = endLayoutLabel };
         }
+
+        if (isStale?.Invoke() == true)
+            return new(revision, variant, "unavailable", ["stale"], null, null);
 
         // Always compute AlphaArk's board layout when at least one unit is on board so placement hints never vanish while buying/refreshing.
         if (topMoves is null && built.Map.Length > 0 && built.BoardCount > 0)
@@ -1065,21 +1085,9 @@ internal sealed class AlphaArkShopPolicy : IDisposable
         if (!status.Available || status.Directory is null)
             return Unavailable(status.Reason ?? "AlphaArk 引擎不可用");
 
-        AlphaArkProcess process;
-        lock (_gate)
-        {
-            if (_disposed)
-                return Unavailable("AlphaArk 引擎已关闭");
-            string key = $"{variant}|{status.Directory}";
-            if (_activeProcess is null || !string.Equals(_activeKey, key, StringComparison.OrdinalIgnoreCase))
-            {
-                _activeProcess?.Dispose();
-                var descriptor = AlphaArkRuntime.GetDescriptor(variant)!;
-                _activeProcess = new AlphaArkProcess(descriptor, status.Directory);
-                _activeKey = key;
-            }
-            process = _activeProcess;
-        }
+        var process = GetOrStartProcess(variant, status.Directory);
+        if (process is null)
+            return Unavailable("AlphaArk 引擎已关闭");
 
         AlphaArkCatalog catalog;
         try { catalog = process.EnsureCatalog(); }

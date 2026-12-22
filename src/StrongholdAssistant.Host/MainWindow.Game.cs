@@ -209,6 +209,7 @@ public partial class MainWindow
         _scanner.ObserveFieldAsync = (frame, at, economy, main, visible, shop) =>
             _api.ObserveFieldAsync(frame, at, economy, main, visible, shop, !_scanner.BoardDetailVisible);
         _api.PromoBannerVisible = () => _scanner.BoardPromoVisible;
+        _api.DetailVisible = () => _scanner.BoardDetailVisible;
         void ConfigureCollection()
         {
             _scanner.CollectionFrame = _api.Settings.Collect ? _api.ObserveCollectionFrame : null;
@@ -235,8 +236,12 @@ public partial class MainWindow
         _scanner.BoardRoutesRequested = () => _api.BoardRoutesEnabled;
         _scanner.BoardFrameReady += (frame, reading) =>
         {
-            if (frame == null || !_scanner.BoardMainScreenVisible || !_scanner.BoardShopVisible
-                || _scanner.BoardDetailVisible || reading is not { IsRest: true }) _api.LeaveAdviceShop();
+            bool alphaArkRest = frame is not null
+                && AlphaArkRuntime.IsAlphaArkEngine(_api.Settings.ShopAdviceEngine)
+                && reading is { IsRest: true };
+            if (!alphaArkRest && (frame == null || !_scanner.BoardMainScreenVisible || !_scanner.BoardShopVisible
+                || _scanner.BoardDetailVisible || reading is not { IsRest: true }))
+                _api.LeaveAdviceShop();
             var upgradeButton = frame is not null && _scanner.BoardMainScreenVisible
                 && _scanner.BoardShopVisible && !_scanner.BoardDetailVisible
                 && reading is { IsRest: true } ? reading.UpgradeButton : null;
@@ -245,7 +250,8 @@ public partial class MainWindow
                 _upgradeButton = upgradeButton;
                 RefreshShopOverlay();
             });
-            if (frame is null || !_scanner.BoardMainScreenVisible || reading is { IsRest: false })
+            if (frame is null || reading is { IsRest: false }
+                || (!_scanner.BoardMainScreenVisible && !_scanner.BoardPromoVisible && !_scanner.BoardDetailVisible))
             {
                 _api.HideFieldOverlay();
             }

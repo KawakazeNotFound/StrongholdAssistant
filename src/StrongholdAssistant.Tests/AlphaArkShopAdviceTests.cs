@@ -13,6 +13,16 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 {
     private static string Data => Path.Combine(AppContext.BaseDirectory, "data");
 
+    private sealed class LiveAlphaArkFactAttribute : FactAttribute
+    {
+        public LiveAlphaArkFactAttribute(string variant = "alphaark_alldiy")
+        {
+            var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
+            if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, variant)))
+                Skip = $"未配置 {AlphaArkRuntime.ModelsDirEnvVar} 或缺少 {variant} 模型目录";
+        }
+    }
+
     private static Dictionary<string, string> LoadCovenantIdToName()
     {
         var ids = JsonSerializer.Deserialize<Dictionary<string, string>>(
@@ -430,15 +440,10 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         finally { api.CloseShopAdvice(); dir.Delete(true); }
     }
 
-    [Fact]
+    [LiveAlphaArkFact("alphaark_alldiy")]
     public async Task LiveAlphaArkAlldiyPredictsOnMultiplayerAbyss()
     {
-        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
-        if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, "alphaark_alldiy")))
-        {
-            output.WriteLine($"Skipping live AlphaArk test: {AlphaArkRuntime.ModelsDirEnvVar} not set or alphaark_alldiy missing.");
-            return;
-        }
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
 
         var status = AlphaArkRuntime.CheckStatus("alphaark_alldiy", modelsDir);
         Assert.True(status.Available, status.Reason);
@@ -1103,15 +1108,10 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Equal("boss_8", r15Built.Request!["boss"]!.GetValue<string>());
     }
 
-    [Fact]
+    [LiveAlphaArkFact("alphaark_alldiy")]
     public void LiveAlphaArkAlldiyPredictCards_BountyTacticAndSupply()
     {
-        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
-        if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, "alphaark_alldiy")))
-        {
-            output.WriteLine($"Skipping live PredictCards test: {AlphaArkRuntime.ModelsDirEnvVar} not set or alphaark_alldiy missing.");
-            return;
-        }
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
 
         var variantDir = Path.Combine(modelsDir, "alphaark_alldiy");
         var meta = AlphaArkModelMetadata.Load(variantDir);
@@ -1185,19 +1185,13 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         output.WriteLine($"Live PredictCards OK: bounty3 top={bounty3.Cards.First(c => c.Rank == 1).Id} ({bounty3.Cards.First(c => c.Rank == 1).Share:P1}), tactic top={tactic3.Cards.First(c => c.Rank == 1).Id}, supply top={supply3.Cards.First(c => c.Rank == 1).Id}");
     }
 
-    [Fact]
-    public void PromoOffer_BuildsSequentialPayloadAndLivePredictsOfferNotFreeze()
+    private static MatchState CreatePromoOfferState()
     {
         var promoShop = Enumerable.Range(0, 6).Select(_ => new MatchCard()).ToArray();
         promoShop[1] = OpCard("蓝毒", price: 0);
         promoShop[2] = OpCard("波登可", price: 0);
         promoShop[3] = OpCard("星极", price: 0);
-
-        var catalog = new AlphaArkCatalog(
-            Operators: new(StringComparer.Ordinal) { "蓝毒", "波登可", "星极", "杰克" },
-            Items: new(StringComparer.Ordinal) { "维式重锤" });
-
-        var state = new MatchState
+        return new MatchState
         {
             ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
             Round = MatchFact<int?>.Of(4),
@@ -1207,6 +1201,15 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Units = MatchFact<MatchUnit[]?>.Of([]),
             Shop = promoShop
         };
+    }
+
+    [Fact]
+    public void PromoOffer_BuildsSequentialPayload()
+    {
+        var catalog = new AlphaArkCatalog(
+            Operators: new(StringComparer.Ordinal) { "蓝毒", "波登可", "星极", "杰克" },
+            Items: new(StringComparer.Ordinal) { "维式重锤" });
+        var state = CreatePromoOfferState();
 
         var built = AlphaArkShopPolicy.BuildRankRequest(
             state, new(30, null, null, IsPromoOffer: true), catalog, LoadCovenantIdToName(), SampleMetadata());
@@ -1219,13 +1222,13 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Equal(1, built.AlphaIdxToPhysicalSlot[0]);
         Assert.Equal(2, built.AlphaIdxToPhysicalSlot[1]);
         Assert.Equal(3, built.AlphaIdxToPhysicalSlot[2]);
+    }
 
-        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
-        if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, "alphaark_alldiy")))
-        {
-            output.WriteLine($"Skipping live promo offer test: {AlphaArkRuntime.ModelsDirEnvVar} not set or alphaark_alldiy missing.");
-            return;
-        }
+    [LiveAlphaArkFact("alphaark_alldiy")]
+    public void LivePromoOffer_PredictsOfferNotFreeze()
+    {
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
+        var state = CreatePromoOfferState();
 
         using var policy = new AlphaArkShopPolicy();
         var covs = LoadCovenantIdToName();
@@ -1457,15 +1460,10 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Equal(new PlacementMove("烈夏", new("bench", 3, 0), new("board", 1, 2), "right"), move);
     }
 
-    [Fact]
+    [LiveAlphaArkFact("alphaark_alldiy")]
     public void LiveCollapsedPlacement_ZeroGoldRollsOutAndPositiveGoldReturnsLayoutOnly()
     {
-        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
-        if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, "alphaark_alldiy")))
-        {
-            output.WriteLine($"Skipping live collapsed placement test: {AlphaArkRuntime.ModelsDirEnvVar} not set or alphaark_alldiy missing.");
-            return;
-        }
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
 
         var variants = new[] { "alphaark_alldiy", "alphaark_bloodwolf" }
             .Where(v => Directory.Exists(Path.Combine(modelsDir, v)))
@@ -1637,15 +1635,10 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
         Assert.Equal(4, moves3!.Length);
     }
 
-    [Fact]
+    [LiveAlphaArkFact("alphaark_bloodwolf")]
     public void LiveCanonicalLayoutCache_MovingUnitPreservesExactTargetFormation()
     {
-        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar);
-        if (string.IsNullOrWhiteSpace(modelsDir) || !Directory.Exists(Path.Combine(modelsDir, "alphaark_bloodwolf")))
-        {
-            output.WriteLine($"Skipping live canonical layout test: {AlphaArkRuntime.ModelsDirEnvVar} not set or alphaark_bloodwolf missing.");
-            return;
-        }
+        var modelsDir = Environment.GetEnvironmentVariable(AlphaArkRuntime.ModelsDirEnvVar)!;
 
         MatchState MakeState(int jackCol, int jackRow, int actions) => new()
         {
@@ -1849,6 +1842,135 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             api.PublishAlphaArkPlacement(movesChanged, "当前场上推荐站位");
             Assert.Equal(3, placementEvents);
             Assert.Equal(3, overlayEvents);
+        }
+        finally { api.CloseShopAdvice(); dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task CollapsedShop_WithEconomyLevelAndMoney_DoesNotTreatAsStableEmptyShop()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var api = await HostApi.CreateAsync(Data, dir.FullName);
+        try
+        {
+            List<ShopAdvice> messages = [];
+            api.Changed += (name, value) => { if (name == "shopAdvice") messages.Add((ShopAdvice)value); };
+            api.ApplyRecognizedMatch(api.Match with { Mode = new("mode_multi_abyss", "终极模拟") }, []);
+            api.SaveSettings(api.Settings with { ShopAdvice = true, ShopAdviceEngine = "alphaark_alldiy" });
+
+            var stableField = typeof(HostApi).GetField("_alphaArkShopStable",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            var openField = typeof(HostApi).GetField("_alphaArkShopCurrentlyOpen",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+            var positiveGoldCollapsedEco = new EconomyReading(4, 8, 2, 5, true);
+            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, positiveGoldCollapsedEco, main: true, visible: false, []);
+            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, positiveGoldCollapsedEco, main: true, visible: false, []);
+
+            Assert.False((bool)stableField.GetValue(api)!);
+            Assert.False((bool)openField.GetValue(api)!);
+
+            await api.UpdateShopAdviceAsync();
+            Assert.DoesNotContain(messages, m => m.MissingInputs.Contains("shopWaiting"));
+            Assert.DoesNotContain(messages, m => m.MissingInputs.Contains("economy"));
+        }
+        finally { api.CloseShopAdvice(); dir.Delete(true); }
+    }
+
+    [Fact]
+    public void BuildRankRequest_PreservesZeroPriceForFreeOperatorCard()
+    {
+        var state = new MatchState
+        {
+            ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
+            Round = MatchFact<int?>.Of(4),
+            Level = MatchFact<int?>.Of(2),
+            Money = MatchFact<int?>.Of(5),
+            MapId = MatchFact<string?>.Of("m01"),
+            Units = MatchFact<MatchUnit[]?>.Of([]),
+            Shop =
+            [
+                new() { Bought = MatchFact<bool?>.Of(true) },
+                ItemCard("维式重锤", price: 2),
+                OpCard("卡达", price: 0),
+                OpCard("烈夏", price: 2),
+                OpCard("慕斯", price: 2),
+                OpCard("霜叶", price: 2)
+            ]
+        };
+
+        var built = AlphaArkShopPolicy.BuildRankRequest(
+            state, new(30, null, null, IsPromoOffer: false), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(built.Request);
+        var freeCard = built.Request!["shop"]!.AsArray()
+            .OfType<JsonObject>()
+            .Single(c => c["name"]?.GetValue<string>() == "卡达");
+        Assert.NotNull(freeCard["price"]);
+        Assert.Equal(0, freeCard["price"]!.GetValue<int>());
+    }
+
+    [Fact]
+    public async Task PublishAlphaArkPlacement_StaleRevisionDoesNotOverwriteOrClearNewerPlacement()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var api = await HostApi.CreateAsync(Data, dir.FullName);
+        try
+        {
+            var tracker = (FieldTracker)typeof(HostApi).GetField("_fieldTracker",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(api)!;
+            tracker.ConfigureIdentity([new() { Name = "烈夏", Tier = 1 }], (_, _, _) => new([new("烈夏", .9)], .9));
+            api.SetFieldOperator(new("bench", 3, 0), "烈夏");
+
+            var revField = typeof(HostApi).GetField("_shopRevision",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            revField.SetValue(api, 10L);
+
+            PlacementMove[] currentMoves = [new("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")];
+            PlacementMove[] staleMoves = [new("烈夏", new("bench", 3, 0), new("board", 4, 1), "left")];
+
+            api.PublishAlphaArkPlacement(currentMoves, "当前决策", adviceRevision: 10L);
+            Assert.Equal(currentMoves, api.Placement!.Moves);
+
+            api.PublishAlphaArkPlacement(staleMoves, "过期决策", adviceRevision: 9L);
+            Assert.Equal(currentMoves, api.Placement!.Moves);
+
+            api.ClearAlphaArkPlacement(adviceRevision: 9L);
+            Assert.NotNull(api.Placement);
+            Assert.Equal(currentMoves, api.Placement!.Moves);
+
+            api.ClearAlphaArkPlacement(adviceRevision: 10L);
+            Assert.Null(api.Placement);
+        }
+        finally { api.CloseShopAdvice(); dir.Delete(true); }
+    }
+
+    [Fact]
+    public async Task PublishPlacement_DoesNotTamperBasedOnWithNewerFieldTimestamp()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        var api = await HostApi.CreateAsync(Data, dir.FullName);
+        try
+        {
+            var tracker = (FieldTracker)typeof(HostApi).GetField("_fieldTracker",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(api)!;
+            tracker.ConfigureIdentity([new() { Name = "烈夏", Tier = 1 }], (_, _, _) => new([new("烈夏", .9)], .9));
+            api.SetFieldOperator(new("bench", 3, 0), "烈夏");
+
+            const string staleBasedOn = "2020-01-01T00:00:00.0000000+00:00";
+            Assert.NotEqual(staleBasedOn, api.Field!.UpdatedAt);
+
+            var genField = typeof(HostApi).GetField("_placementGeneration",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            int currentGen = (int)genField.GetValue(api)!;
+            var publishMethod = typeof(HostApi).GetMethod("PublishPlacement",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+
+            var result = new PlacementResult(staleBasedOn, DateTimeOffset.UtcNow.ToString("O"),
+                "balanced", [new("烈夏", new("bench", 3, 0), new("board", 1, 2), "right")], 0, [], null, null, []);
+            publishMethod.Invoke(api, [result, currentGen, null]);
+
+            Assert.NotNull(api.Placement);
+            Assert.Equal(staleBasedOn, api.Placement!.BasedOn);
         }
         finally { api.CloseShopAdvice(); dir.Delete(true); }
     }

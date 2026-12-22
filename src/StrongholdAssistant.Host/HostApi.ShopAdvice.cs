@@ -88,7 +88,7 @@ public sealed partial class HostApi
 
     internal void ClearShopAdvice()
     {
-        bool cleared;
+        long? clearRevision = null;
         lock (_fieldGate)
         {
             if (_shopAdviceKey == null && _lastShopAdvice == null) return;
@@ -98,10 +98,15 @@ public sealed partial class HostApi
             _alphaArkUnstableFrames = 0;
             _lastReadyShopSignature = null;
             _lastReadyRound = null;
-            cleared = true;
-            Changed?.Invoke("shopAdvice", new ShopAdvice(++_shopRevision, ActiveShopModelId, "unavailable", [], null, null));
+            clearRevision = ++_shopRevision;
+            Changed?.Invoke("shopAdvice", new ShopAdvice(clearRevision.Value, ActiveShopModelId, "unavailable", [], null, null));
         }
-        if (cleared) ClearAlphaArkPlacement();
+        if (clearRevision.HasValue) ClearAlphaArkPlacement(clearRevision.Value);
+    }
+
+    private bool IsShopRevisionStale(long revision)
+    {
+        lock (_fieldGate) return revision != _shopRevision || _shopClosed;
     }
 
     private void ResetShopHistory()
@@ -113,6 +118,7 @@ public sealed partial class HostApi
         _priorAdviceMode = null;
         _lastKnownRemainingDeploy = null;
         _shopHistory.Clear();
+        _alphaArkPolicy?.ClearLayoutCache();
         LeaveAdviceShop();
     }
 
@@ -268,7 +274,7 @@ public sealed partial class HostApi
                     if (useAlphaArk)
                     {
                         var clock = System.Diagnostics.Stopwatch.StartNew();
-                        try { advice = _alphaArkPolicy.Predict(revision, engine, modelsDir, state, context, _names, _operatorCharIds); }
+                        try { advice = _alphaArkPolicy.Predict(revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision)); }
                         catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
                         {
                             ASPAssistant.Core.AppLogger.Error("AlphaArk", $"Predict failed engine={engine}: {ex.Message}");
@@ -326,10 +332,10 @@ public sealed partial class HostApi
                         {
                             placementLabel = "当前场上推荐站位（展开商店后更新本步决策）";
                         }
-                        PublishAlphaArkPlacement(moves, placementLabel);
+                        PublishAlphaArkPlacement(moves, placementLabel, revision);
                     }
                     else
-                        ClearAlphaArkPlacement();
+                        ClearAlphaArkPlacement(revision);
                 }
             });
         }
@@ -438,7 +444,7 @@ public sealed partial class HostApi
                     try
                     {
                         advice = _alphaArkPolicy.PredictCollapsedPlacement(
-                            revision, engine, modelsDir, state, context, _names, _operatorCharIds);
+                            revision, engine, modelsDir, state, context, _names, _operatorCharIds, () => IsShopRevisionStale(revision));
                     }
                     catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
                     {
@@ -463,10 +469,10 @@ public sealed partial class HostApi
                     string placementLabel = advice.Status == "ready"
                         ? advice.Action?.Label ?? "推荐站位"
                         : "当前场上推荐站位（展开商店后更新本步决策）";
-                    PublishAlphaArkPlacement(moves, placementLabel);
+                    PublishAlphaArkPlacement(moves, placementLabel, revision);
                 }
                 else
-                    ClearAlphaArkPlacement();
+                    ClearAlphaArkPlacement(revision);
             });
         }
     }
