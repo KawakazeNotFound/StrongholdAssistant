@@ -734,14 +734,20 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             api.ApplyRecognizedMatch(api.Match with { Mode = new("mode_multi_abyss", "终极模拟") }, []);
             api.SaveSettings(api.Settings with { ShopAdvice = true, ShopAdviceEngine = "alphaark_alldiy", AlphaArkModelsDir = modelsDir });
 
-            var zeroGoldRest = new EconomyReading(3, 0, 2, 7, true) { RefreshCost = null, Frozen = null };
+            var zeroGoldRest = new EconomyReading(3, 0, 2, 7, true) { FreeRefreshCount = 0, RefreshCost = null, Frozen = null };
             await api.ObserveFieldAsync([], DateTimeOffset.UtcNow, zeroGoldRest, true, false, [], true);
             await firstAdvice.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
             Assert.NotEmpty(messages);
             Assert.DoesNotContain(messages, m => m.MissingInputs.Contains("shopClosed"));
             Assert.DoesNotContain("shopWaiting", messages[^1].MissingInputs);
-            // Only truly collapsed shop (Level == null, Money == null, no cards/empty) should emit shopClosed.
+
+            // When both FreeRefreshCount and RefreshCost are unknown at 0 gold with no board units, fail closed as shopClosed.
+            var zeroGoldUnknownRefresh = new EconomyReading(3, 0, 2, 7, true) { FreeRefreshCount = null, RefreshCost = null, Frozen = null };
+            await api.ObserveFieldAsync([], DateTimeOffset.UtcNow, zeroGoldUnknownRefresh, true, false, [], true);
+            Assert.Equal(["shopClosed"], messages[^1].MissingInputs);
+
+            // Truly collapsed shop (Level == null, Money == null, no cards/empty) also emits shopClosed.
             var collapsedRest = new EconomyReading(3, null, null, null, true);
             await api.ObserveFieldAsync([], DateTimeOffset.UtcNow, collapsedRest, true, false, [], true);
             Assert.Equal(["shopClosed"], messages[^1].MissingInputs);
@@ -1199,12 +1205,11 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             new("bounty", bountyIds.Take(3).Select(id => new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).ToArray()), 3, covs);
         CheckAdvice(bounty3, 3);
 
-        // 6-card multi bounty (with 1 unreadable null slot)
-        var bounty6Cards = bountyIds.Take(5).Select(id => (AdaptChoice?)new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).Append(null).ToArray();
-        var bounty6 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
-            new("bounty", bounty6Cards), 3, covs);
-        CheckAdvice(bounty6, 5);
-        Assert.Null(bounty6.Cards[5].Rank);
+        // 5-card multi bounty (all readable; null-slot rejection per alphaark_policy.py:396-402 is covered offline)
+        var bounty5Cards = bountyIds.Take(5).Select(id => (AdaptChoice?)new AdaptChoice(id, id, "", meta.BountiesById[id].Tier)).ToArray();
+        var bounty5 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
+            new("bounty", bounty5Cards), 3, covs);
+        CheckAdvice(bounty5, 5);
 
         // 3-card tactic
         var tactic3 = policy.PredictCards("alphaark_alldiy", modelsDir, state, new(30, null, null, DeployCap: 4),
@@ -2915,7 +2920,7 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             Moves: targets,
             PlacementPhase: "final");
         var locked = new HostApi.AlphaArkFinalLock(
-            "alphaark_alldiy", "models", 4, "m01", baseAdvice, targets, TotalUnits: 4, CapturedWhileShopOpen: false);
+            "alphaark_alldiy", "models", 4, "m01", baseAdvice, targets, TotalUnits: 4, CapturedWhileShopOpen: false, RosterSignature: "");
 
         // 杰克 already in place, 卡达 swapped onto (0,0), 慕斯 temporarily parked on bench(2,0),
         // 霜叶 missing due to transient OCR glitch. Also add a second 卡达 on bench to ensure board is preferred.
@@ -3044,8 +3049,8 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 
             var captureType = typeof(HostApi).GetNestedType("FinalLockCaptureContext",
                 System.Reflection.BindingFlags.NonPublic)!;
-            object MakeCapture(int? round, string? mapId, bool finishedSpending, bool isPromoOffer, int totalUnits, bool open) =>
-                Activator.CreateInstance(captureType, engine, modelsDir, round, mapId, finishedSpending, isPromoOffer, totalUnits, open)!;
+            object MakeCapture(int? round, string? mapId, bool finishedSpending, bool isPromoOffer, int totalUnits, bool open, string rosterSignature) =>
+                Activator.CreateInstance(captureType, engine, modelsDir, round, mapId, finishedSpending, isPromoOffer, totalUnits, open, rosterSignature)!;
 
             var tracker = (FieldTracker)fieldTrackerField.GetValue(api)!;
             var restReadingType = typeof(HostApi).GetNestedType("RestReading",
@@ -3081,10 +3086,11 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             var finalAdvice = new ShopAdvice(1, engine, "ready", [],
                 new("end", Label: "结束回合"), new(0.9, 2.0, 2), Moves: moves, PlacementPhase: "final");
 
-            void SeedFinalLock(int totalUnits = 2)
+            void SeedFinalLock(int totalUnits = 2, string? rosterSignature = null)
             {
                 lock (fieldGate) revisionField.SetValue(api, 1L);
-                publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, false, totalUnits, false), false]);
+                string sig = rosterSignature ?? HostApi.BuildRosterSignature(api.GetMatchState());
+                publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, false, totalUnits, false, sig), false]);
             }
 
             // 1. Acquire lock on end + final + money=0 + !promo + valid map + totalUnits>0.
@@ -3097,24 +3103,29 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 
             // Non-qualifying capture (e.g. promo offer or unfinished spending) must not lock.
             lock (fieldGate) lockField.SetValue(api, null);
-            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", false, false, 2, false), false]);
+            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", false, false, 2, false, ""), false]);
             Assert.Null(lockField.GetValue(api));
-            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, true, 2, false), false]);
+            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, true, MakeCapture(5, "m01", true, true, 2, false, ""), false]);
             Assert.Null(lockField.GetValue(api));
 
-            // 2. Re-acquire lock and verify collapsed update rebases bench-parked unit WITHOUT unlocking or clearing lock.
+            // 2. Re-acquire lock matching live roster signature and verify collapsed update rebases bench-parked unit WITHOUT unlocking.
+            SeedField(5, "m01", FieldUnitAt("bench", 1, 0, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             SeedFinalLock(totalUnits: 2);
             api.ObserveEconomy(new EconomyReading(5, 0, 2, 6, true));
             api.ObserveEconomy(new EconomyReading(5, 0, 2, 6, true));
             Assert.Equal(0, api.Match.Economy?.Money);
             lock (fieldGate)
             {
-                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true)));
-                Assert.True((bool)isLockActiveMethod.Invoke(api, [5, new EconomyReading(5, 0, 2, 6, true), false])!);
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }));
+                Assert.True((bool)isLockActiveMethod.Invoke(api, [5, new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }, false])!);
                 // Collapsed-shop frames often have Money == null in raw EconomyReading while Match.Economy retains 0.
                 Assert.True((bool)isLockActiveMethod.Invoke(api, [5, new EconomyReading(5, null, null, null, true), false])!);
+                // When both FreeRefreshCount and RefreshCost are null across economy and _matchRest, fail closed.
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = null, RefreshCost = null }));
+                Assert.False((bool)isLockActiveMethod.Invoke(api, [5, new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = null, RefreshCost = null }, false])!);
+                // Restore known-zero free refresh for the subsequent rebase assertion.
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }));
             }
-            SeedField(5, "m01", FieldUnitAt("bench", 1, 0, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             published.Clear();
             await api.UpdateCollapsedAlphaArkPlacementAsync();
 
@@ -3137,16 +3148,16 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             // 3. Unlock when money > 0.
             lock (fieldGate)
             {
-                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 3, 2, 6, true)));
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 3, 2, 6, true) { FreeRefreshCount = 0 }));
             }
             await api.UpdateCollapsedAlphaArkPlacementAsync();
             Assert.Null(lockField.GetValue(api));
 
-            // 4. Unlock when TotalUnits increases (e.g. 2 -> 3 newly un-occluded unit after shop collapse).
+            // 4. Unlock when TotalUnits/roster changes (e.g. 2 -> 3 newly un-occluded unit after shop collapse).
             SeedFinalLock(totalUnits: 2);
             lock (fieldGate)
             {
-                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true)));
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }));
             }
             SeedField(5, "m01",
                 FieldUnitAt("board", 4, 2, "杰克"),
@@ -3162,21 +3173,33 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
 
             // 5b. Lock captured while shop was open unlocks once when shop collapses so full unobstructed board recomputes.
             lock (fieldGate) revisionField.SetValue(api, 1L);
-            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, false, MakeCapture(5, "m01", true, false, 3, true), false]);
+            publishMethod.Invoke(api, [1L, finalAdvice, true, null, 5, false, false, MakeCapture(5, "m01", true, false, 3, true, HostApi.BuildRosterSignature(api.GetMatchState())), false]);
             Assert.NotNull(lockField.GetValue(api));
             lock (fieldGate)
             {
-                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true)));
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }));
             }
             await api.UpdateCollapsedAlphaArkPlacementAsync();
             Assert.Null(lockField.GetValue(api));
 
-            // 6. Unlock on round change.
-            SeedFinalLock(totalUnits: 2);
+            // 5c. Lock unlocks when both FreeRefreshCount and RefreshCost are unknown (null/null).
+            SeedFinalLock(totalUnits: 3);
             lock (fieldGate)
             {
-                matchRestField.SetValue(api, MakeRest(new EconomyReading(6, 0, 2, 6, true)));
+                matchRestField.SetValue(api, MakeRest(new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = null, RefreshCost = null }));
             }
+            await api.UpdateCollapsedAlphaArkPlacementAsync();
+            Assert.Null(lockField.GetValue(api));
+
+            // 5d. Lock captured while shop was collapsed unlocks when shop opens.
+            SeedFinalLock(totalUnits: 3);
+            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, new EconomyReading(5, 0, 2, 6, true) { FreeRefreshCount = 0 }, main: true, visible: true, []);
+            await api.UpdateShopAdviceAsync();
+            Assert.Null(lockField.GetValue(api));
+
+            // 6. Unlock on round change.
+            await api.ObserveBoardTurn([], DateTimeOffset.UtcNow, new EconomyReading(6, 0, 2, 6, true) { FreeRefreshCount = 0 }, main: true, visible: false, []);
+            SeedFinalLock(totalUnits: 2);
             SeedField(6, "m01", FieldUnitAt("board", 4, 2, "杰克"), FieldUnitAt("board", 2, 1, "卡达"));
             await api.UpdateCollapsedAlphaArkPlacementAsync();
             Assert.Null(lockField.GetValue(api));
@@ -3186,5 +3209,305 @@ public sealed class AlphaArkShopAdviceTests(ITestOutputHelper output)
             api.CloseShopAdvice();
             dir.Delete(true);
         }
+    }
+
+    [Fact]
+    public void AlphaArkRoundMemory_PreventsCrossMapUnknownBenchManualSellGainAndDuplicatePollution()
+    {
+        // 1. Same-round MapId switch resets fielded/benched masks.
+        var mapMemory = new AlphaArkRoundMemory();
+        mapMemory.Observe(new FieldState("m01", 5, "t0", [KnownFieldUnit("board", 0, 0, "杰克")], []));
+        mapMemory.Observe(new FieldState("m01", 5, "t1",
+            [KnownFieldUnit("bench", 1, 0, "杰克")],
+            [new FieldEvent("t1", "move", "杰克", new("board", 0, 0), new("bench", 1, 0))]));
+        Assert.Single(mapMemory.Snapshot(5).Benched);
+        mapMemory.Observe(new FieldState("m02", 5, "t2", [KnownFieldUnit("bench", 1, 0, "杰克")], []));
+        Assert.Empty(mapMemory.Snapshot(5).Fielded);
+        Assert.Empty(mapMemory.Snapshot(5).Benched);
+
+        // 2. Single-frame unrecognized bench unit must NOT wipe existing _benched mask.
+        var unknownBenchMemory = new AlphaArkRoundMemory();
+        unknownBenchMemory.Observe(new FieldState("m01", 5, "t0", [KnownFieldUnit("board", 0, 0, "杰克")], []));
+        unknownBenchMemory.Observe(new FieldState("m01", 5, "t1",
+            [KnownFieldUnit("bench", 1, 0, "杰克")],
+            [new FieldEvent("t1", "move", "杰克", new("board", 0, 0), new("bench", 1, 0))]));
+        Assert.Single(unknownBenchMemory.Snapshot(5).Benched);
+        var unknownBenchUnit = new FieldUnit("bench", 1, 0, 1, Operator: null, Source: "auto") { Status = "unknown" };
+        unknownBenchMemory.Observe(new FieldState("m01", 5, "t2", [unknownBenchUnit], []));
+        var keptBenched = Assert.Single(unknownBenchMemory.Snapshot(5).Benched);
+        Assert.Equal("杰克", keptBenched.Name);
+
+        // 3. Manual board correction or board addition without benchDelta < 0 must NOT mark _fielded.
+        var manualMemory = new AlphaArkRoundMemory();
+        manualMemory.Observe(new FieldState("m01", 5, "t0", [KnownFieldUnit("bench", 1, 0, "卡达")], []));
+        manualMemory.Observe(new FieldState("m01", 5, "t1", [FieldUnitAt("board", 0, 0, "卡达")], []));
+        Assert.Empty(manualMemory.Snapshot(5).Fielded);
+        manualMemory.Observe(new FieldState("m01", 5, "t2",
+            [FieldUnitAt("board", 0, 0, "卡达"), KnownFieldUnit("board", 2, 0, "烈夏")], []));
+        Assert.Empty(manualMemory.Snapshot(5).Fielded);
+
+        // 4. Same-frame sell or gain log prevents snapshot diff from misclassifying board->bench.
+        var sellGainMemory = new AlphaArkRoundMemory();
+        sellGainMemory.Observe(new FieldState("m01", 5, "t0",
+            [KnownFieldUnit("board", 0, 0, "杰克"), KnownFieldUnit("board", 1, 0, "慕斯")], []));
+        sellGainMemory.Observe(new FieldState("m01", 5, "t1",
+            [KnownFieldUnit("bench", 1, 0, "杰克"), KnownFieldUnit("board", 1, 0, "慕斯")],
+            [new FieldEvent("t1", "sell", "杰克", new("board", 0, 0), null)]));
+        Assert.Empty(sellGainMemory.Snapshot(5).Benched);
+        sellGainMemory.Observe(new FieldState("m01", 5, "t2",
+            [KnownFieldUnit("bench", 1, 0, "杰克"), KnownFieldUnit("bench", 2, 0, "慕斯")],
+            [new FieldEvent("t2", "gain", "慕斯", null, new("bench", 2, 0))]));
+        Assert.Empty(sellGainMemory.Snapshot(5).Benched);
+
+        // 5. RemoveMatching preserves the non-matching elite/normal copy when both share the same operator name.
+        var dupMemory = new AlphaArkRoundMemory();
+        dupMemory.Observe(new FieldState("m01", 5, "t0",
+            [KnownFieldUnit("bench", 1, 0, "杰克", elite: false), KnownFieldUnit("bench", 2, 0, "杰克", elite: true)], []));
+        // Field normal first, elite second so name-only removal would delete the wrong record.
+        dupMemory.Observe(new FieldState("m01", 5, "t1",
+            [KnownFieldUnit("board", 1, 0, "杰克", elite: false), KnownFieldUnit("board", 0, 0, "杰克", elite: true)],
+            [
+                new FieldEvent("t1b", "move", "杰克", new("bench", 2, 0), new("board", 0, 0)),
+                new FieldEvent("t1a", "move", "杰克", new("bench", 1, 0), new("board", 1, 0))
+            ]));
+        Assert.Equal(2, dupMemory.Snapshot(5).Fielded.Length);
+        // Snapshot diff benches ONLY the elite copy; normal copy must stay in _fielded.
+        dupMemory.Observe(new FieldState("m01", 5, "t2",
+            [KnownFieldUnit("board", 1, 0, "杰克", elite: false), KnownFieldUnit("bench", 1, 0, "杰克", elite: true)], []));
+        var remainingFielded = Assert.Single(dupMemory.Snapshot(5).Fielded);
+        Assert.False(remainingFielded.Elite);
+        Assert.Equal(new FieldCell("board", 1, 0), remainingFielded.LastCell);
+        var newBenched = Assert.Single(dupMemory.Snapshot(5).Benched);
+        Assert.True(newBenched.Elite);
+        Assert.Equal(new FieldCell("bench", 1, 0), newBenched.LastCell);
+    }
+
+    [Fact]
+    public void AlphaArkFieldThrottle_InvalidateScanRollsBackRemainingDeploy()
+    {
+        var throttle = new AlphaArkFieldThrottle();
+        throttle.RecordScan("shopA", remainingDeploy: 3, nowTicks: 100);
+        Assert.False(throttle.IsDeployChanged(3));
+        Assert.True(throttle.IsDeployChanged(2));
+
+        throttle.RecordScan("shopB", remainingDeploy: 2, nowTicks: 200);
+        Assert.False(throttle.IsDeployChanged(2));
+
+        throttle.InvalidateScan();
+        Assert.True(throttle.IsDeployChanged(2));
+        Assert.False(throttle.IsDeployChanged(3));
+        Assert.True(throttle.ShouldScan(fieldRound: 5, economyRound: 5, shopKey: "shopB", remainingDeploy: 3, nowTicks: 250));
+
+        // Rolling back the very first scan restores unset sentinel so no spurious deploy diff fires.
+        var fresh = new AlphaArkFieldThrottle();
+        fresh.RecordScan("shopFirst", remainingDeploy: 4, nowTicks: 10);
+        Assert.True(fresh.IsDeployChanged(3));
+        fresh.InvalidateScan();
+        Assert.False(fresh.IsDeployChanged(3));
+    }
+
+    [Fact]
+    public void AlphaArkFinalLock_RosterSignatureAndFreeRefreshZeroContracts()
+    {
+        MatchState MakeState(MatchUnit[] units, MatchCovenant[]? covenants = null, MatchBagSlot[]? bag = null) => new()
+        {
+            Units = MatchFact<MatchUnit[]?>.Of(units),
+            Covenants = covenants is null ? MatchFact<MatchCovenant[]?>.Unknown : MatchFact<MatchCovenant[]?>.Of(covenants),
+            Bag = bag is null ? MatchFact<MatchBagSlot[]?>.Unknown : MatchFact<MatchBagSlot[]?>.Of(bag)
+        };
+
+        var hammer = new MatchEquipment { Name = MatchFact<string?>.Of("维式重锤"), Elite = MatchFact<bool?>.Of(false) };
+        var covLayers2 = new MatchCovenant { Id = MatchFact<string?>.Of("cov_a"), Layers = MatchFact<int?>.Of(2) };
+        var covLayers3 = new MatchCovenant { Id = MatchFact<string?>.Of("cov_a"), Layers = MatchFact<int?>.Of(3) };
+        var bagItem = new MatchBagSlot
+        {
+            Slot = MatchFact<int?>.Of(0),
+            Item = MatchFact<MatchEntity?>.Of(new() { Name = MatchFact<string?>.Of("维式重锤") }),
+            Elite = MatchFact<bool?>.Of(false),
+            Occluded = MatchFact<bool?>.Of(false)
+        };
+
+        string baseSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(0, 0, "杰克", false), BenchMatchUnit(1, "卡达", false)],
+            [covLayers2],
+            []));
+
+        // Repositioning the same roster keeps signature identical.
+        string movedSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(4, 2, "杰克", false), BoardMatchUnit(1, 1, "卡达", false)],
+            [covLayers2],
+            []));
+        Assert.Equal(baseSig, movedSig);
+
+        // Selling a unit changes signature.
+        string soldSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(0, 0, "杰克", false)],
+            [covLayers2],
+            []));
+        Assert.NotEqual(baseSig, soldSig);
+
+        // Equipping an item changes signature.
+        var equippedJack = BoardMatchUnit(0, 0, "杰克", false) with { Equipment = MatchFact<MatchEquipment[]?>.Of([hammer]) };
+        string equippedSig = HostApi.BuildRosterSignature(MakeState(
+            [equippedJack, BenchMatchUnit(1, "卡达", false)],
+            [covLayers2],
+            []));
+        Assert.NotEqual(baseSig, equippedSig);
+
+        // Merging to elite changes signature.
+        string eliteSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(0, 0, "杰克", true), BenchMatchUnit(1, "卡达", false)],
+            [covLayers2],
+            []));
+        Assert.NotEqual(baseSig, eliteSig);
+
+        // Covenant layer count change changes signature.
+        string layerSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(0, 0, "杰克", false), BenchMatchUnit(1, "卡达", false)],
+            [covLayers3],
+            []));
+        Assert.NotEqual(baseSig, layerSig);
+
+        // Bag change changes signature.
+        string bagSig = HostApi.BuildRosterSignature(MakeState(
+            [BoardMatchUnit(0, 0, "杰克", false), BenchMatchUnit(1, "卡达", false)],
+            [covLayers2],
+            [bagItem]));
+        Assert.NotEqual(baseSig, bagSig);
+
+        Assert.True(HostApi.IsFreeRefreshKnownZero(0, null));
+        Assert.True(HostApi.IsFreeRefreshKnownZero(0, 0));
+        Assert.True(HostApi.IsFreeRefreshKnownZero(null, 2));
+        Assert.False(HostApi.IsFreeRefreshKnownZero(1, 2));
+        Assert.False(HostApi.IsFreeRefreshKnownZero(null, 0));
+        Assert.False(HostApi.IsFreeRefreshKnownZero(null, null));
+    }
+
+    [Fact]
+    public void FoldPlacementPlanWithStop_CircuitBreaksOnLayoutTimeout()
+    {
+        var state = SimpleOpenShopState([BenchMatchUnit(1, "杰克", false), BenchMatchUnit(2, "卡达", false)]);
+        var built = AlphaArkShopPolicy.BuildRankRequest(
+            state, new(30, null, null, DeployCap: 3), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        Assert.NotNull(built.Request);
+
+        var initialTop = ParseJson("""{"kind":"field","uid":100,"logit":2.0}""");
+        int rankCalls = 0;
+        int layoutCalls = 0;
+        var (_, _) = AlphaArkShopPolicy.FoldPlacementPlanWithStop(
+            initialTop,
+            built,
+            req =>
+            {
+                string op = req["op"]!.GetValue<string>();
+                if (op == "layout")
+                {
+                    layoutCalls++;
+                    throw new TimeoutException("simulated layout timeout");
+                }
+                rankCalls++;
+                return rankCalls == 1
+                    ? ParseJson("""{"ranked":[{"kind":"field","uid":101,"logit":1.8}]}""")
+                    : ParseJson("""{"ranked":[{"kind":"refresh","logit":1.0}]}""");
+            },
+            maxSteps: 6,
+            layoutCache: null,
+            variant: "alphaark_alldiy",
+            isStale: null,
+            budget: null,
+            out bool engineFaulted);
+
+        Assert.True(engineFaulted);
+        Assert.Equal(1, layoutCalls);
+    }
+
+    [Fact]
+    public void EnrichBuyIntentAndPlan_AbortsOnInsufficientMoneyOrConsumedUnitWithItems()
+    {
+        var buyOpTop = ParseJson("""{"kind":"buy","idx":0,"price":2,"logit":1.8}""");
+
+        // Insufficient money returns (null, null, null) without calling engine.
+        var poorState = SimpleOpenShopState([BoardMatchUnit(0, 0, "杰克", false)], money: 1);
+        var builtPoor = AlphaArkShopPolicy.BuildRankRequest(
+            poorState, new(30, null, null, DeployCap: 3), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        bool poorEngineCalled = false;
+        var (poorIntent, poorDetail, poorSteps) = AlphaArkShopPolicy.EnrichBuyIntentAndPlan(buyOpTop, "buy", builtPoor, _ =>
+        {
+            poorEngineCalled = true;
+            return ParseJson("""{"ranked":[]}""");
+        });
+        Assert.False(poorEngineCalled);
+        Assert.Null(poorIntent);
+        Assert.Null(poorDetail);
+        Assert.Null(poorSteps);
+
+        // Merge that would consume a bench copy carrying equipment returns (null, null, null) without calling engine.
+        var hammer = new MatchEquipment { Name = MatchFact<string?>.Of("维式重锤"), Elite = MatchFact<bool?>.Of(false) };
+        var equippedBenchCopy = BenchMatchUnit(1, "卡达", false) with { Equipment = MatchFact<MatchEquipment[]?>.Of([hammer]) };
+        var mergeState = SimpleOpenShopState([BoardMatchUnit(0, 0, "卡达", false), equippedBenchCopy], money: 8);
+        var builtMerge = AlphaArkShopPolicy.BuildRankRequest(
+            mergeState, new(30, null, null, DeployCap: 3), SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        bool mergeEngineCalled = false;
+        var (mergeIntent, mergeDetail, mergeSteps) = AlphaArkShopPolicy.EnrichBuyIntentAndPlan(buyOpTop, "buy", builtMerge, _ =>
+        {
+            mergeEngineCalled = true;
+            return ParseJson("""{"ranked":[]}""");
+        });
+        Assert.False(mergeEngineCalled);
+        Assert.Null(mergeIntent);
+        Assert.Null(mergeDetail);
+        Assert.Null(mergeSteps);
+    }
+
+    [Fact]
+    public void EnrichSellPlan_ReturnsNullWhenSoldUnitHasItems()
+    {
+        var meta = new AlphaArkModelMetadata
+        {
+            ValidMaps = ["m03"],
+            BossByEnemyKey = [],
+            HiddenBossByEnemyKey = [],
+            BountiesById = [],
+            TacticsById = [],
+            ItemsById = [],
+            ShopWidthByMode = new() { ["mode_multi_abyss"] = new() { [2] = 5 } },
+            SellPricesByOperator = new() { [("杰克", false)] = 1 }
+        };
+        var hammer = new MatchEquipment { Name = MatchFact<string?>.Of("维式重锤"), Elite = MatchFact<bool?>.Of(false) };
+        var equippedBoardJack = BoardMatchUnit(0, 0, "杰克", elite: false) with { Equipment = MatchFact<MatchEquipment[]?>.Of([hammer]) };
+        var state = SimpleOpenShopState([equippedBoardJack], money: 1);
+        var built = AlphaArkShopPolicy.BuildRankRequest(
+            state, new(30, null, null, DeployCap: 3), SampleCatalog(), LoadCovenantIdToName(), meta);
+        var sellTop = ParseJson("""{"kind":"sell","uid":200,"logit":2.0}""");
+
+        bool engineCalled = false;
+        var steps = AlphaArkShopPolicy.EnrichSellPlan(sellTop, built, meta, _ =>
+        {
+            engineCalled = true;
+            return ParseJson("""{"ranked":[{"kind":"refresh","logit":1.0}]}""");
+        });
+        Assert.False(engineCalled);
+        Assert.Null(steps);
+    }
+
+    [Fact]
+    public void BuildCardRequest_RejectsNullCardSlot()
+    {
+        var state = new MatchState
+        {
+            ModeId = MatchFact<string?>.Of("mode_multi_abyss"),
+            Round = MatchFact<int?>.Of(3),
+            Level = MatchFact<int?>.Of(2),
+            Money = MatchFact<int?>.Of(6),
+            MapId = MatchFact<string?>.Of("m01"),
+            BossId = MatchFact<string?>.Of("enemy_9013_acstmk"),
+            Units = MatchFact<MatchUnit[]?>.Of([BoardMatchUnit(0, 0, "杰克", false)])
+        };
+        var pageWithNull = new AdaptReading("bounty", [new AdaptChoice("enemyeffect_1", "enemyeffect_1", "", 2), null]);
+        var (req, readableCount, _, fatalReason) = AlphaArkShopPolicy.BuildCardRequest(
+            state, new(30, null, null, DeployCap: 4), pageWithNull, 3, SampleCatalog(), LoadCovenantIdToName(), SampleMetadata());
+        Assert.Null(req);
+        Assert.Equal(0, readableCount);
+        Assert.Equal("noReadableCards", fatalReason);
     }
 }
