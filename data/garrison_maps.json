@@ -1055,6 +1055,13 @@
         "XDGGTXGGGSXX",
         "XXXXXXXXXXXX"
       ],
+      "bossCells": [
+        "XXXHTGGGXSXX",
+        "XXXHTGGGXXXX",
+        "XXXHTXGGXXXX",
+        "XDGGTXGGGSXX",
+        "XXXXXXXXXXXX"
+      ],
       "routes": [
         {
           "spawn": [

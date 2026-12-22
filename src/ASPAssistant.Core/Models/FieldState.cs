@@ -24,6 +24,7 @@ public sealed partial record FieldObservation(DateTimeOffset At, bool IsRest, st
     int? Money = null, string? DragOperator = null, bool MainScreen = true)
 {
     public string? PanelOperator { get; init; }
+    public bool? PanelElite { get; init; }
     public FieldEquipment[]? Equipment { get; init; }
     public FieldSummon[]? Summons { get; init; }
     public FieldBagSlot[]? Bag { get; init; }

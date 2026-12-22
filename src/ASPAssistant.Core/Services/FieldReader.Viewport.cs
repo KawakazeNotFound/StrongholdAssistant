@@ -34,6 +34,8 @@ public sealed partial class FieldReader
                 X = viewport.X + p.Value.X * viewport.Width,
                 Y = viewport.Y + p.Value.Y * viewport.Height,
                 Size = p.Value.Size * viewport.Height
-            }));
+            }),
+            geometry.Camera,
+            geometry.BossRound);
     }
 }

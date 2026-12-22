@@ -9,13 +9,18 @@ namespace ASPAssistant.Core.Services;
 public sealed record FieldBadge(double X, double Y, int Tier, double Score, double Size = 40);
 public sealed record FieldOverlayGeometry(BoardProjection Projection,
     IReadOnlyDictionary<FieldCell, (double X, double Y)> Anchors,
-    IReadOnlyDictionary<FieldCell, FieldBadge> Badges);
+    IReadOnlyDictionary<FieldCell, FieldBadge> Badges,
+    BoardCamera? Camera = null,
+    bool BossRound = false);
 
 /// <summary>按格读取角标与身体证据；低矮干员通过既有小人模板补证占用。</summary>
 public sealed partial class FieldReader : IDisposable
 {
     // 阶数角标随界面缩放，37 像素位于原有两档中间；细边的 I 阶在此尺寸无法跨档匹配。
     private static readonly int[] BadgeSizes = [34, 37, 40, 44];
+    // 参考 MAA StrongholdProtocol@DragInitialLevels / DragEliteLevels（I–VI 阶养成 LV 对照）。
+    private static readonly int[] DetailInitialLevelsByTier = [55, 60, 1, 1, 1, 1];
+    private static readonly int[] DetailEliteLevelsByTier = [50, 55, 60, 60, 60, 60];
     private readonly IOcrEngine _ocr;
     private readonly FieldEquipmentReader _equipment;
     private readonly EquipmentBagReader _bag;
@@ -99,14 +104,14 @@ public sealed partial class FieldReader : IDisposable
     public void Reset() { _boards.Clear(); _round = null; _lastMap = null; _pendingMap = null; _lastCamera = null; _lastCameraSize = default; _frameSize = null; KnownMap = null; _shopCards.Clear(); Summons = []; _lastBag = null; }
 
     // 就绪控件可能露在外部窗口旁；棋盘中大面积连续的中性纯色不是地形纹理。
-    internal static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(byte[] frame)
+    public static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(byte[] frame)
     {
         using var stream = new MemoryStream(frame);
         using var bitmap = new Bitmap(stream);
         return InspectSurface(bitmap);
     }
 
-    internal static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(Bitmap bitmap)
+    public static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(Bitmap bitmap)
     {
         var low = new int[75, 150]; var high = new int[75, 150];
         for (int row = 0; row < 75; row++) for (int col = 0; col < 150; col++)
@@ -138,9 +143,11 @@ public sealed partial class FieldReader : IDisposable
     }
 
     public async Task<FieldObservation> ReadAsync(byte[] frame, DateTimeOffset at, EconomyReading? economy,
-        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, RectangleF? cursorRegion = null, bool readShop = true)
+        bool mainScreen, bool shopVisible, IReadOnlyList<ShopItem> shop, RectangleF? cursorRegion = null, bool readShop = true,
+        bool? routeBossRound = null)
     {
         using var timing = FieldRecognitionTiming.Measure("reader");
+        if (routeBossRound is { } confirmed) BossRound = confirmed;
         OverlayGeometry = null;
         _frameGeometry = null;
         _lastBag = null;
@@ -173,10 +180,11 @@ public sealed partial class FieldReader : IDisposable
             selected = controls.Any(t => t.Text.Replace(" ", "") == "出售");
         }
         var equipment = drag is not null && selected ? await _equipment.ReadAsync(frame, drag) : null;
+        bool? panelElite = drag is not null && selected ? await ReadDetailEliteAsync(frame, scale, drag) : null;
         // 选中干员或装备时就绪按钮仍可见，出售、销毁和范围预览会遮住棋盘中间的格子。
         if (panel || !mainScreen)
             return new(at, true, null, economy.Round, new Dictionary<FieldCell, int>(), Money: economy.Money, DragOperator: dragging ? drag : null, MainScreen: false)
-                { PanelOperator = drag, Equipment = equipment };
+                { PanelOperator = drag, PanelElite = panelElite, Equipment = equipment };
         // 棋盘按短边等比、居中显示；只转换棋盘，详情和商店控件仍在原画面读取。
         var (boardFrame, viewport) = NormalizeBoardViewport(frame, bitmap.Width, bitmap.Height);
         using var boardStream = ReferenceEquals(boardFrame, frame) ? null : new MemoryStream(boardFrame);
@@ -190,13 +198,25 @@ public sealed partial class FieldReader : IDisposable
             _lastCameraSize = default;
             _frameSize = size;
         }
-        var key = (bitmap.Width, bitmap.Height, shopVisible);
         string? mapHint = KnownMap ?? _lastMap;
+        // 首领镜头提示本身不能决定地图；仅有当回合路线证据时才允许在未锁图时跨图匹配。
+        bool fitBossMap = BossRound && (mapHint is not null || routeBossRound == true);
+        if (fitBossMap && !shopVisible)
+        {
+            // 首领地形下两个镜头的地板颜色极其接近。卡边实测和空店标识共同限定候选，仍需棋盘拟合通过。
+            ShopLayout.ResolveUiScale(bitmap, GameUiScale.Shop(bitmap), Theme, null, out shopVisible);
+        }
+        var key = (bitmap.Width, bitmap.Height, shopVisible);
         _boards.TryGetValue(key, out var board);
         if (board is not null && KnownMap is not null && board.MapId != KnownMap) board = null;
         BoardMatch? cameraOnly = null;
-        if (BossRound && mapHint is not null)
-            board = _board.RecognizeDetailed(boardFrame, mapHint, bossRound: true).Match;
+        if (fitBossMap)
+        {
+            var target = shopVisible ? BoardCamera.Expanded : BoardCamera.Collapsed;
+            board = mapHint is null
+                ? _board.RecognizeBossWithoutMap(boardFrame, target).Match
+                : _board.RecognizeDetailed(boardFrame, mapHint, target, bossRound: true).Match;
+        }
         else if (board is null)
         {
             // 空卡较多时商店长边会漏检；镜头由棋盘本身判定，不能直接把“没检测到卡”当收店。
@@ -248,8 +268,45 @@ public sealed partial class FieldReader : IDisposable
         }
         else if (readShop) _shopCards.Clear();
         return new(at, true, resultMap, economy.Round, cells,
-            cards, economy.Money) { PanelOperator = drag, Equipment = equipment,
+            cards, economy.Money) { PanelOperator = drag, PanelElite = panelElite, Equipment = equipment,
                 Sprites = ReadSprites(boardFrame, cells), Geometry = _frameGeometry, Summons = Summons, Bag = _lastBag };
+    }
+
+    internal static bool? ResolveDetailEliteFromLevel(int tier, int level)
+    {
+        if (tier is < 1 or > 6) return null;
+        int init = DetailInitialLevelsByTier[tier - 1];
+        int elite = DetailEliteLevelsByTier[tier - 1];
+        if (init == elite) return null;
+        if (level == elite) return true;
+        if (level == init) return false;
+        return null;
+    }
+
+    private async Task<bool?> ReadDetailEliteAsync(byte[] frame, double scale, string operatorName)
+    {
+        int tier = 0;
+        foreach (var (name, opTier) in _operatorTiers)
+        {
+            if (string.Equals(name, operatorName, StringComparison.Ordinal))
+            {
+                tier = opTier;
+                break;
+            }
+        }
+        if (tier is < 1 or > 6) return null;
+        // MAA StrongholdProtocol@DragLevelOcr ROI [112, 208, 48, 40]@720p => [168, 312, 72, 60]@1080p。
+        var texts = await _ocr.RecognizeRegionAsync(frame,
+            (int)(168 * scale), (int)(312 * scale), (int)(72 * scale), (int)(60 * scale));
+        var levels = new HashSet<int>();
+        foreach (var t in texts)
+        {
+            string digits = new(t.Text.Where(char.IsDigit).ToArray());
+            if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out int lv))
+                levels.Add(lv);
+        }
+        if (levels.Count != 1) return null;
+        return ResolveDetailEliteFromLevel(tier, levels.First());
     }
 
     private static bool HasDetailPanel(Bitmap bitmap, double scale)
@@ -345,7 +402,7 @@ public sealed partial class FieldReader : IDisposable
         for (int row = 0; row < 4; row++)
             for (int col = 0; col <= 6; col++)
             {
-                if (map is not null && !GarrisonMap.CanDeploy(map.At(new(col, row)), melee: false)) continue;
+                if (map is not null && !GarrisonMap.CanDeploy(map.At(new(col, row), BossRound), melee: false)) continue;
                 var p = projection.Project(col + .5, row + .5);
                 var p2 = projection.Project(col + 1.5, row + .5);
                 // 棋盘坐标会镜像，角色阶数角标仍在角色左上方。
@@ -434,7 +491,7 @@ public sealed partial class FieldReader : IDisposable
             var p = anchors[cell];
             var badge = ReadBadge(px, bitmap.Width, bitmap.Height, p.X, p.Y, cell.Zone == "board");
             // 首排被盟约栏遮住时（含高台抬升后的角标），用可见身体缩小阶数候选或验证残缺下框。
-            bool highGround = map is not null && cell.Zone == "board" && map.At(new(cell.Col, cell.Row)) == BoardCellType.High;
+            bool highGround = map is not null && cell.Zone == "board" && map.At(new(cell.Col, cell.Row), BossRound) == BoardCellType.High;
             double row0Lift = highGround ? 26 * width / 1920 : 0;
             if (badge is null && cell is { Zone: "board", Row: 0 } && p.Y - row0Lift < 200 * width / 1920)
                 badge = ReadCovenantBadge(px, bodyPixels, spriteImage, cell, bitmap.Width, bitmap.Height, p.X, p.Y, badgeScale, highGround);
@@ -460,7 +517,8 @@ public sealed partial class FieldReader : IDisposable
                 (float)(90 / width), (float)(155 / height));
             if (hidden?.Any(r => r.IntersectsWith(area)) == true) cells.Remove(cell);
         }
-        OverlayGeometry = new(projection, anchors.ToDictionary(p => p.Key, p => (p.Value.X / width, p.Value.Y / height)), matchedBadges);
+        OverlayGeometry = new(projection, anchors.ToDictionary(p => p.Key, p => (p.Value.X / width, p.Value.Y / height)), matchedBadges,
+            expanded ? BoardCamera.Expanded : BoardCamera.Collapsed, BossRound);
         ReadSummons(spriteImage, cells);
         foreach (var summon in Summons) matchedBadges.Remove(new(summon.Zone, summon.Col, summon.Row));
         var occupiedBenchFeet = cells.Where(p => p.Key.Zone == "bench" && p.Value > 0 && _cellGeometry.ContainsKey(p.Key))
@@ -468,6 +526,38 @@ public sealed partial class FieldReader : IDisposable
             .ToArray();
         _lastBag = _bag.Read(spriteImage, projection, occupiedBenchFeet);
         return cells;
+    }
+
+    /// <summary>
+    /// 极速轻量核验：仅对受影响的少量格子复用 ReadBadge 检查等阶角标（跳过全盘扫描、ONNX 分类与装备栏），耗时约 5–15ms。
+    /// </summary>
+    public IReadOnlyDictionary<FieldCell, int> VerifyCellsByBadge(
+        byte[] frame,
+        FieldOverlayGeometry geometry,
+        IReadOnlyList<FieldCell> cells)
+    {
+        var result = new Dictionary<FieldCell, int>();
+        if (cells.Count == 0 || geometry.Anchors.Count == 0) return result;
+        using var stream = new MemoryStream(frame);
+        using var bitmap = new Bitmap(stream);
+        var (boardFrame, viewport) = NormalizeBoardViewport(frame, bitmap.Width, bitmap.Height);
+        using var boardStream = ReferenceEquals(boardFrame, frame) ? null : new MemoryStream(boardFrame);
+        using var normalized = boardStream is null ? null : new Bitmap(boardStream);
+        var boardBitmap = normalized ?? bitmap;
+        var px = new Pixels(boardBitmap);
+        double w = boardBitmap.Width, h = boardBitmap.Height;
+        bool cropped = viewport.Width != 1 || viewport.Height != 1;
+        foreach (var cell in cells.Distinct())
+        {
+            if (!geometry.Anchors.TryGetValue(cell, out var anchor)) continue;
+            double ax = cropped ? (anchor.X - viewport.X) / viewport.Width : anchor.X;
+            double ay = cropped ? (anchor.Y - viewport.Y) / viewport.Height : anchor.Y;
+            double cx = ax * w, cy = ay * h;
+            if (cx < 20 || cx > w - 55 || cy < 120 * h / 1080 || cy + 55 > h) continue;
+            var badge = ReadBadge(px, boardBitmap.Width, boardBitmap.Height, cx, cy, cell.Zone == "board");
+            result[cell] = badge?.Tier ?? 0;
+        }
+        return result;
     }
 
     // 每格分别检查平地和高台的固定位置；角标不再按最近距离分配到其他格。

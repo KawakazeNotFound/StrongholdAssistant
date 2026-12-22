@@ -24,8 +24,8 @@ public sealed class EquipmentBagReader : IDisposable
 {
     private const int NormWidth = 1920;
     private const int NormHeight = 1080;
-    private const int SlotCount = 5;
-    private const double EquipRow = 4.22;
+    public const int SlotCount = 5;
+    public const double EquipRow = 4.22;
     private const int OccHalfW = 44;
     private const int OccHalfH = 34;
     private const double MinEdgeEnergy = 74.0;

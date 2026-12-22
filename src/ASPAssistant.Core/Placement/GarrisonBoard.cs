@@ -44,6 +44,8 @@ public sealed class GarrisonMap
     public int FirstColumn { get; }
     /// <summary>[row, column - FirstColumn].</summary>
     public BoardCellType[,] Cells { get; }
+    /// <summary>首领回合（第 14/15 回合）地形微调后的可部署格，缺省时沿用普通回合 Cells。</summary>
+    public BoardCellType[,]? BossCells { get; init; }
     // 保留数据文件中的原始格子字符，供小棋盘使用。
     public string[]? CellRows { get; init; }
     /// <summary>Ordered ground routes, each from a spawn to the defense point.</summary>
@@ -54,12 +56,15 @@ public sealed class GarrisonMap
     public int RowCount => Cells.GetLength(0);
     public int ColumnCount => Cells.GetLength(1);
 
-    public BoardCellType At(BoardCell cell)
+    public BoardCellType At(BoardCell cell) => At(cell, bossRound: false);
+
+    public BoardCellType At(BoardCell cell, bool bossRound)
     {
+        var grid = bossRound && BossCells is not null ? BossCells : Cells;
         int c = cell.Col - FirstColumn;
-        return cell.Row < 0 || cell.Row >= RowCount || c < 0 || c >= ColumnCount
+        return cell.Row < 0 || cell.Row >= grid.GetLength(0) || c < 0 || c >= grid.GetLength(1)
             ? BoardCellType.Blocked
-            : Cells[cell.Row, c];
+            : grid[cell.Row, c];
     }
 
     public IEnumerable<(BoardCell Cell, BoardCellType Type)> AllCells()

@@ -51,7 +51,61 @@ public static class ShopLayout
     /// <summary>两侧长直边的明暗差确认卡身仍在，不用 OCR 空结果判断收店。</summary>
     public static bool HasCards(Bitmap image, double k, GameShopTheme theme)
     {
-        return Enumerable.Range(0, 6).Any(slot => HasCard(image, k, theme, slot));
+        return CountCards(image, k, theme) > 0;
+    }
+
+    public static int CountCards(Bitmap image, double k, GameShopTheme theme)
+    {
+        int count = 0;
+        for (int slot = 0; slot < 6; slot++)
+            if (HasCard(image, k, theme, slot)) count++;
+        return count;
+    }
+
+    // 实机 UI100 测得卡距约 243/220≈1.1045，标称 100/90≈1.1111，UI90 为 1.0。
+    private static readonly double[] StandardUiScales = [243.0 / 220.0, 100.0 / 90.0, 1.0];
+
+    /// <summary>
+    /// 商店 UI 缩放单一信源：当实测 k 在缺卡/5 格商店下回退为 1.000 且卡边未命中时，
+    /// 按已确认缩放与标准档位（UI100 / UI90）纯像素探测命中卡数最多的真实缩放，零额外 OCR。
+    /// </summary>
+    public static double ResolveUiScale(Bitmap image, double measuredK, GameShopTheme theme, double? confirmedK, out bool hasCards)
+    {
+        int measuredCount = CountCards(image, measuredK, theme);
+        if (measuredCount > 0)
+        {
+            hasCards = true;
+            return measuredK;
+        }
+        double bestK = measuredK;
+        int bestCount = 0;
+        if (confirmedK is double ck and >= 1d and <= 100d / 90d)
+        {
+            int c = CountCards(image, ck, theme);
+            if (c > bestCount)
+            {
+                bestCount = c;
+                bestK = ck;
+            }
+        }
+        foreach (double cand in StandardUiScales)
+        {
+            if (Math.Abs(cand - measuredK) < 1e-4) continue;
+            if (confirmedK is double confirmed && Math.Abs(cand - confirmed) < 1e-4) continue;
+            int c = CountCards(image, cand, theme);
+            if (c > bestCount)
+            {
+                bestCount = c;
+                bestK = cand;
+            }
+        }
+        if (bestCount > 0)
+        {
+            hasCards = true;
+            return bestK;
+        }
+        hasCards = false;
+        return confirmedK is double fallback and >= 1d and <= 100d / 90d ? fallback : measuredK;
     }
 
     public static bool HasCard(Bitmap image, double k, GameShopTheme theme, int slot)

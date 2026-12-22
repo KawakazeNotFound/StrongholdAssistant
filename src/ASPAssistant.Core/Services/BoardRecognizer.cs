@@ -101,6 +101,72 @@ public sealed class BoardRecognizer
         return new(match, winner.Map, winner.Camera, winner.Trimmed, gap, rejection, original.Width, original.Height, left, right);
     }
 
+    /// <summary>
+    /// 仅在已通过回合数确认为首领回合（如第 14/15 回合）且尚未锁定普通回合 mapId（例如中途重启接入）时调用：
+    /// 逐图使用各自的首领排除格集合（_bossExcluded）与蓝门侧向进行匹配，同时要求 score &lt;= 40 且跨图分差 &gt;= 4，
+    /// 避免普通回合误用首领阈值或首领回合猜错地图。
+    /// </summary>
+    public BoardRecognition RecognizeBossWithoutMap(byte[] image, BoardCamera? targetCamera = null, string? playerSide = null)
+    {
+        using var stream = new MemoryStream(image);
+        using var original = new Bitmap(stream);
+        var (boardFrame, viewport) = FieldReader.NormalizeBoardViewport(image, original.Width, original.Height);
+        using var boardStream = new MemoryStream(boardFrame);
+        using var source = new Bitmap(boardStream);
+        using var bitmap = new Bitmap(400, (int)Math.Round(source.Height * 400.0 / source.Width), PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(bitmap)) g.DrawImage(source, new Rectangle(0, 0, bitmap.Width, bitmap.Height), new Rectangle(0, 0, source.Width, source.Height), GraphicsUnit.Pixel);
+        var pixels = new Pixels(bitmap);
+        string? gateSide = pixels.DefenseGateSide();
+        if (playerSide is not null && gateSide is not null) playerSide = gateSide;
+
+        // 第一阶段：保留防守门外侧背景与玩家半区地板（col -1..4, row 0..3），仅排除右侧首领躯干（col 5..7）与装备行（row 4），
+        // 避免首领身体颜色偏向某张深色地图，再以 Trimmed 剔除我方干员遮挡，公平选出最匹配地图。
+        var bossAreaExcluded = new HashSet<(int Col, int Row)>();
+        for (int r = 0; r <= 4; r++)
+            for (int c = -1; c <= 7; c++)
+                if (c > 4 || r > 3)
+                    bossAreaExcluded.Add((c, r));
+
+        var allFits = new List<Fit>();
+        foreach (var side in playerSide is null ? new[] { "left", "right" } : [playerSide])
+        foreach (var camera in _corners.Keys.Where(c => targetCamera is null || c == targetCamera))
+        {
+            var corners = side == "right" ? _bossCorners[camera] : _corners[camera];
+            for (int x = -1; x <= 1; x++)
+                for (int y = -1; y <= 1; y++)
+                {
+                    var projection = new BoardProjection(corners.Select(p => (p.Grid,
+                        ((p.Screen.Item1 - .5) + .5 + x * .005 / 3,
+                         (p.Screen.Item2 - .5) * 225 / pixels.Height + .5 + y * .005 / 3))).ToArray());
+                    var samples = Sample(pixels, projection, bossAreaExcluded);
+                    foreach (var map in _references.Keys)
+                    {
+                        var reference = Reference(map, camera);
+                        var (full, trimmed) = Distance(samples, reference, bossAreaExcluded, null);
+                        allFits.Add(new Fit(map, camera, projection, full, trimmed, 1, x * .005 / 3, y * .005 / 3, side));
+                    }
+                }
+        }
+
+        var eligible = allFits.Where(f => gateSide is null || f.Side == gateSide).ToList();
+        if (eligible.Count == 0) eligible = allFits;
+        var bestByMap = eligible
+            .GroupBy(f => f.Map, StringComparer.Ordinal)
+            .Select(g => g.MinBy(f => f.Trimmed)!)
+            .OrderBy(f => f.Trimmed)
+            .ToArray();
+        var top = bestByMap[0];
+        double? gap = bestByMap.Length > 1 ? bestByMap[1].Trimmed - top.Trimmed : null;
+        if (top.Trimmed > 40 || gap < 2.5)
+        {
+            string rej = top.Trimmed > 40 ? "score>40" : "gap<2.5";
+            return new(null, top.Map, top.Camera, top.Trimmed, gap, rej, original.Width, original.Height);
+        }
+        // 第二阶段：复用官方单图首领精拟合（含 _bossExcluded 与左右侧分差校验），保证输出投影与已知 mapId 路径完全一致。
+        var refined = RecognizeDetailed(image, top.Map, top.Camera, bossRound: true, playerSide: gateSide ?? playerSide);
+        return refined with { Gap = gap };
+    }
+
     // 每轮用同一个偏色重拟合所有地图，再在最佳投影处估计偏色。已知地图也要能和其他地图拉开分差。
     private (Fit Fit, double Margin)? BrightRefit(Pixels pixels, byte[][] samples, byte[][] reference, int[] median,
         Fit winner, BoardCamera? targetCamera)

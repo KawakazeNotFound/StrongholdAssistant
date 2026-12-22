@@ -44,6 +44,7 @@ public sealed class PlacementAdapter
     private readonly Dictionary<string, string> _transforms;
     private readonly CombatEffectStore _effects;
     private readonly GarrisonBoardData _board;
+    public GarrisonBoardData Board => _board;
     private readonly EnemyRouteStore _routes;
     private readonly GarrisonSpawnStore _spawns;
     private readonly PlacementPlanner _planner;

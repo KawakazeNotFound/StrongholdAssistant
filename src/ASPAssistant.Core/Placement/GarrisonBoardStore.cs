@@ -23,11 +23,22 @@ public static class GarrisonBoardStore
         foreach (var m in maps.GetProperty("maps").EnumerateArray())
         {
             var rows = m.GetProperty("cells").EnumerateArray().Select(r => r.GetString() ?? "").ToList();
-            int width = rows.Max(r => r.Length);
-            var cells = new BoardCellType[rows.Count, width];
-            for (int r = 0; r < rows.Count; r++)
-                for (int c = 0; c < width; c++)
-                    cells[r, c] = c < rows[r].Length ? CellType(rows[r][c]) : BoardCellType.Blocked;
+            static BoardCellType[,] ParseGrid(IReadOnlyList<string> rowStrings)
+            {
+                int w = rowStrings.Max(r => r.Length);
+                var grid = new BoardCellType[rowStrings.Count, w];
+                for (int r = 0; r < rowStrings.Count; r++)
+                    for (int c = 0; c < w; c++)
+                        grid[r, c] = c < rowStrings[r].Length ? CellType(rowStrings[r][c]) : BoardCellType.Blocked;
+                return grid;
+            }
+            var cells = ParseGrid(rows);
+            BoardCellType[,]? bossCells = null;
+            if (m.TryGetProperty("bossCells", out var bc) && bc.ValueKind == JsonValueKind.Array)
+            {
+                var bossRows = bc.EnumerateArray().Select(r => r.GetString() ?? "").ToList();
+                if (bossRows.Count > 0) bossCells = ParseGrid(bossRows);
+            }
             var routes = new List<IReadOnlyList<BoardCell>>();
             if (m.TryGetProperty("routes", out var rs))
                 foreach (var route in rs.EnumerateArray())
@@ -46,7 +57,7 @@ public static class GarrisonBoardStore
                     foreach (var c in kind.Value.EnumerateArray()) terrain[new BoardCell(c[0].GetInt32(), c[1].GetInt32())] = k;
                 }
             list.Add(new GarrisonMap(m.GetProperty("id").GetString() ?? "", m.GetProperty("name").GetString() ?? "",
-                firstColumn, cells, routes) { Terrain = terrain, CellRows = rows.ToArray() });
+                firstColumn, cells, routes) { BossCells = bossCells, Terrain = terrain, CellRows = rows.ToArray() });
         }
 
         return new GarrisonBoardData { Maps = list };

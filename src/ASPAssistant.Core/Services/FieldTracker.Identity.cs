@@ -327,7 +327,7 @@ public sealed partial class FieldTracker
             if (used.Contains(pair.From.Cell) || !added.Contains(pair.To)) continue;
             var from = pair.From; var to = pair.To;
             used.Add(from.Cell);
-            _units[to] = pair.From with { Zone = to.Zone, Col = to.Col, Row = to.Row };
+            _units[to] = pair.From with { Zone = to.Zone, Col = to.Col, Row = to.Row, Dir = null };
             _moved.Add(to);
             _gainSources.Remove(to);
             _gains.RemoveAll(g => g.Cell == from.Cell || g.Cell == to);

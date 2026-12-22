@@ -8,6 +8,7 @@ public sealed partial class FieldTracker
 {
     private GarrisonBoardData? _maps;
     private string? _knownMap;
+    private bool _bossRound;
     public void ConfigureMaps(GarrisonBoardData maps) => _maps = maps;
 
     public FieldState? State { get; private set; }
@@ -22,6 +23,7 @@ public sealed partial class FieldTracker
     private const double GainWindowSeconds = 6;
     private readonly List<(DateTimeOffset At, FieldCell Cell)> _gains = [];
     private string? _drag;
+    private bool? _dragElite;
     private FieldEquipment[]? _dragEquipment;
     private Dictionary<FieldCell, FieldUnit>? _beforeDrag;
     private int? _money, _dragMoney;
@@ -30,8 +32,8 @@ public sealed partial class FieldTracker
     public void Reset()
     {
         ResetIdentity();
-        State = null; _knownMap = null; _units.Clear(); _log.Clear();
-        _gains.Clear(); _drag = null; _dragEquipment = null; _beforeDrag = null;
+        State = null; _knownMap = null; _bossRound = false; _units.Clear(); _log.Clear();
+        _gains.Clear(); _drag = null; _dragElite = null; _dragEquipment = null; _beforeDrag = null;
         ResetTriggers();
         _money = _dragMoney = null; _battle = false;
         _manualOnly.Clear();
@@ -75,7 +77,7 @@ public sealed partial class FieldTracker
             || cell.Zone == "board" && cell.Col is >= 0 and <= 6 && cell.Row is >= 0 and <= 4))
             throw new ArgumentException("格坐标无效。");
         if (cell.Zone == "board" && _maps?.Find(_knownMap ?? State?.MapId ?? "") is { } map
-            && !GarrisonMap.CanDeploy(map.At(new(cell.Col, cell.Row)), false))
+            && !GarrisonMap.CanDeploy(map.At(new(cell.Col, cell.Row), _bossRound), false))
             throw new ArgumentException("这格不能放置干员。");
         if (name is null && _manualOnly.Remove(cell))
         {
@@ -97,12 +99,13 @@ public sealed partial class FieldTracker
 
     public bool Observe(FieldObservation o, bool recognize = true, bool force = false)
     {
-        if (!o.IsRest) { _battle = true; _drag = null; _dragEquipment = null; _beforeDrag = null; ResetTriggers(); _gains.Clear(); return false; }
+        if (!o.IsRest) { _battle = true; _drag = null; _dragElite = null; _dragEquipment = null; _beforeDrag = null; ResetTriggers(); _gains.Clear(); return false; }
         _knownMap = o.MapId ?? _knownMap;
+        if (o.Geometry is { } obsGeo) _bossRound = obsGeo.BossRound;
         bool pruned = false;
         if (_knownMap is { } mapId && _maps?.Find(mapId) is { } map)
         {
-            bool Blocked(FieldCell c) => c.Zone == "board" && !GarrisonMap.CanDeploy(map.At(new(c.Col, c.Row)), false);
+            bool Blocked(FieldCell c) => c.Zone == "board" && !GarrisonMap.CanDeploy(map.At(new(c.Col, c.Row), _bossRound), false);
             // 禁放格是确定的空格，不能按“本帧不可见”保留或恢复旧人。
             foreach (var cell in _units.Keys.Concat(_missing.Keys).Where(Blocked).Distinct().ToArray())
             {
@@ -143,6 +146,7 @@ public sealed partial class FieldTracker
                 _dragMoney = _money;
             }
             _drag = drag;
+            if (o.PanelElite is not null) _dragElite = o.PanelElite;
             if (o.Equipment is not null) _dragEquipment = o.Equipment;
             return pruned;
         }
@@ -192,7 +196,7 @@ public sealed partial class FieldTracker
             {
                 var from = removed[0]; var to = added[0];
                 _units[to] = _units[to] with { Operator = name, Source = "drag", Status = before[from].Status == "sure" ? "sure" : before[from].Status == "auto" ? "auto" : "pending", Candidates = before[from].Candidates,
-                    Elite = before[from].Operator == name ? before[from].Elite : null, Equipment = _dragEquipment ?? before[from].Equipment };
+                    Elite = _dragElite ?? (before[from].Operator == name ? before[from].Elite : null), Dir = null, Equipment = _dragEquipment ?? before[from].Equipment };
                 Add(o.At, "move", name, from, to); removed.Clear(); added.Clear();
             }
             else if (removed.Count == 1 && added.Count == 0 && o.Money > _dragMoney)
@@ -210,14 +214,14 @@ public sealed partial class FieldTracker
                     foreach (var (from, to) in new[] { (a, b), (b, a) })
                     {
                         var u = before[from];
-                        _units[to] = _units[to] with { Operator = known ? u.Operator : null, Source = known ? u.Source : null, Status = known ? u.Status : "unknown", Candidates = known ? u.Candidates : [], Elite = known ? u.Elite : null, Equipment = known ? u.Equipment : null };
+                        _units[to] = _units[to] with { Operator = known ? u.Operator : null, Source = known ? u.Source : null, Status = known ? u.Status : "unknown", Candidates = known ? u.Candidates : [], Elite = known ? u.Elite : null, Dir = null, Equipment = known ? u.Equipment : null };
                         Add(o.At, "move", known ? u.Operator : null, from, to);
                     }
                     var origin = changed.Where(c => before[c].Operator == name).ToArray();
                     if (known && origin.Length == 1 && DragMatchesTier(name, before[origin[0]].Tier, before))
                     {
                         var to = origin[0] == a ? b : a;
-                        _units[to] = _units[to] with { Operator = name, Source = "drag", Status = before[origin[0]].Status, Candidates = before[origin[0]].Candidates, Equipment = _dragEquipment ?? _units[to].Equipment };
+                        _units[to] = _units[to] with { Operator = name, Source = "drag", Status = before[origin[0]].Status, Candidates = before[origin[0]].Candidates, Elite = _dragElite ?? _units[to].Elite, Dir = null, Equipment = _dragEquipment ?? _units[to].Equipment };
                     }
                 }
                 else
@@ -227,8 +231,8 @@ public sealed partial class FieldTracker
                     if (origins.Length == 1)
                     {
                         var possible = before.Values.Where(u => u.Tier == origins[0].Tier).ToArray();
-                        if (possible.Length == 1 && _dragEquipment is not null)
-                            _units[origins[0].Cell] = _units[origins[0].Cell] with { Equipment = _dragEquipment };
+                        if (possible.Length == 1 && (_dragEquipment is not null || _dragElite is not null))
+                            _units[origins[0].Cell] = _units[origins[0].Cell] with { Elite = _dragElite ?? _units[origins[0].Cell].Elite, Equipment = _dragEquipment ?? _units[origins[0].Cell].Equipment };
                         else if (possible.Length == 2)
                         {
                             foreach (var u in possible)
@@ -246,7 +250,7 @@ public sealed partial class FieldTracker
         }
         _moved.Clear();
         CaptureGainContext(o, before, dragged);
-        _drag = null; _dragEquipment = null; _beforeDrag = null;
+        _drag = null; _dragElite = null; _dragEquipment = null; _beforeDrag = null;
         HashSet<FieldCell> merged;
         if (!_battle)
         {
@@ -269,12 +273,28 @@ public sealed partial class FieldTracker
 
         else merged = PairMoves(o, before, removed, added);
 
-        // 仅在原格升一阶且同名两份消失时，沿用原格装备；不改变既有身份判定。
+        // 1) 原格升一阶且同名两份消失时，沿用原格装备并标记精锐；
+        // 2) 同阶三合一精锐合并（非卖出，同阶非精锐同名干员消失 >= 1 份且有买卡/2份同时消失），标记存活原格为精锐。
+        bool notSold = !(o.Money > _money);
+        bool spentMoney = _money.HasValue && o.Money.HasValue && o.Money.Value < _money.Value;
         foreach (var (cell, unit) in _units.ToArray())
-            if (before.TryGetValue(cell, out var old) && old.Operator is not null && unit.Tier == old.Tier + 1
-                && before.Values.Count(u => u.Cell != cell && u.Operator == old.Operator && u.Tier == old.Tier
-                    && o.Cells.TryGetValue(u.Cell, out int tier) && tier == 0) == 2)
-                _units[cell] = unit with { Equipment = old.Equipment };
+        {
+            if (!before.TryGetValue(cell, out var old) || old.Operator is null) continue;
+            int vanishedSameOp = before.Values.Count(u => u.Cell != cell && u.Operator == old.Operator && u.Tier == old.Tier && u.Elite != true
+                && o.Cells.TryGetValue(u.Cell, out int tier) && tier == 0);
+            if (unit.Tier == old.Tier + 1 && vanishedSameOp == 2)
+            {
+                _units[cell] = unit with { Elite = true, Equipment = old.Equipment };
+            }
+            else if (!_battle && notSold && old.Elite != true && unit.Tier == old.Tier
+                && (vanishedSameOp >= 2
+                    || (vanishedSameOp == 1 && spentMoney
+                        && before.Values.Count(u => u.Operator == old.Operator && u.Tier == old.Tier && u.Elite != true) >= 2
+                        && _units.Values.Count(u => u.Operator == old.Operator && u.Tier == old.Tier) == 1)))
+            {
+                _units[cell] = unit with { Elite = true, Equipment = unit.Equipment ?? old.Equipment };
+            }
+        }
         ResolveIdentity(o, before, force, merged);
         if (o.Cells.Count > 0) ReconcileUnseenCopies(o, before);
         ApplyEquipment(o);
@@ -358,13 +378,19 @@ public sealed partial class FieldTracker
 
     private bool ApplyEquipment(FieldObservation o)
     {
-        if (o.PanelOperator is null || o.Equipment is null) return false;
+        if (o.PanelOperator is null || (o.Equipment is null && o.PanelElite is null)) return false;
         var matches = _units.Values.Where(u => u.Operator == o.PanelOperator).ToArray();
         // 没有选中格的可靠证据时，同名多份不写。
         if (matches.Length != 1) return false;
         var unit = matches[0];
-        if (unit.Equipment?.SequenceEqual(o.Equipment) == true) return false;
-        _units[unit.Cell] = unit with { Equipment = o.Equipment };
+        bool equipChanged = o.Equipment is not null && unit.Equipment?.SequenceEqual(o.Equipment) != true;
+        bool eliteChanged = o.PanelElite is not null && unit.Elite != o.PanelElite;
+        if (!equipChanged && !eliteChanged) return false;
+        _units[unit.Cell] = unit with
+        {
+            Equipment = o.Equipment ?? unit.Equipment,
+            Elite = o.PanelElite ?? unit.Elite
+        };
         return true;
     }
 

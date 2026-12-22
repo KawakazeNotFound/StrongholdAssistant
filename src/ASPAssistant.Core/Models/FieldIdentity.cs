@@ -8,6 +8,7 @@ public sealed partial record FieldUnit
     public string Status { get; init; } = Operator is null ? "unknown" : "sure";
     public FieldCandidate[] Candidates { get; init; } = [];
     public bool? Elite { get; init; }
+    public string? Dir { get; init; }
 }
 
 public sealed partial record FieldState
