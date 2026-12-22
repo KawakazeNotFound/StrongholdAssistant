@@ -110,7 +110,7 @@ public sealed partial class HostApi
         RecomputeTracking();
     }
 
-    private void RecomputeTracking()
+    private void RecomputeTracking(bool triggerAdvice = true)
     {
         _trackingStage = _trackingTarget is { } target
             ? TrackingStageView(target, _trackingSession.Stage, Match.Economy?.Round) : null;
@@ -137,7 +137,7 @@ public sealed partial class HostApi
             && !names.Contains(o.Name)).Select(o => o.Name).ToArray();
         Volatile.Write(ref _trackedNames, names);
         Volatile.Write(ref _secondaryNames, secondary);
-        if (Settings.ShopAdvice) _ = UpdateShopAdviceAsync();
+        if (triggerAdvice && Settings.ShopAdvice) _ = UpdateShopAdviceAsync();
         ShopChanged?.Invoke();
     }
 
@@ -148,11 +148,20 @@ public sealed partial class HostApi
             .SelectMany(g => g.Members).Where(m => !owned.Contains(m.Name) && !banned.Contains(m.Name)).ToArray();
     }
 
-    public int? UpgradeTarget => Match.Economy is { Level: { } level } economy
-        ? _trackingTarget?.Upgrades?.FirstOrDefault(u => u.Round == economy.Round && level < u.Level)?.Level
-            ?? (Settings.ShopAdvice && _lastShopAdvice is { Status: "ready", Action.Kind: "upgrade" } && level < 6
-                ? level + 1 : null)
-        : null;
+    public int? UpgradeTarget
+    {
+        get
+        {
+            if (Match.Economy is not { Level: { } level } economy) return null;
+            if (_trackingTarget?.Upgrades?.FirstOrDefault(u => u.Round == economy.Round && level < u.Level)?.Level is { } target)
+                return target;
+            ShopAdvice? last;
+            bool enabled;
+            lock (_fieldGate) { enabled = Settings.ShopAdvice; last = _lastShopAdvice; }
+            return enabled && last is { Status: "ready", Action.Kind: "upgrade" } && level < 6
+                ? level + 1 : null;
+        }
+    }
 
     // 与界面 stages.ts 的 currentStage、stageView 保持一致。
     private static LineupDto TrackingStageView(LineupDto lineup, int? fixedStage, int? round)
@@ -177,7 +186,10 @@ public sealed partial class HostApi
     {
         var names = TrackedNames;
         var secondary = SecondaryNames;
-        int? adviceSlot = Settings.ShopAdvice && _lastShopAdvice is { Status: "ready", Action: { Kind: "buy" or "offer", ShopSlot: int slot } }
+        ShopAdvice? last;
+        bool enabled;
+        lock (_fieldGate) { enabled = Settings.ShopAdvice; last = _lastShopAdvice; }
+        int? adviceSlot = enabled && last is { Status: "ready", Action: { Kind: "buy" or "offer", ShopSlot: int slot } }
             ? slot : null;
         foreach (var item in items)
         {

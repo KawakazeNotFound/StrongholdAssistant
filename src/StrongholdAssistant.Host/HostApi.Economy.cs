@@ -178,11 +178,16 @@ public sealed partial class HostApi
             if (reading.Money is { } money)
             {
                 bool roundChanged = Match.Economy?.Round != round;
+                // Only retain prior same-round level/cost when the shop panel is collapsed (level unreadable);
+                // once a level is read, a missing cost must stay null instead of keeping a stale or pre-upgrade cost.
+                bool retainCollapsedEconomy = !roundChanged && reading.Level is null;
                 int? level = reading.Level ?? (roundChanged ? null : Match.Economy?.Level);
-                int? upgradeCost = reading.UpgradeCost ?? (roundChanged ? null : Match.Economy?.UpgradeCost);
+                int? upgradeCost = level >= 6
+                    ? null
+                    : reading.UpgradeCost ?? (retainCollapsedEconomy ? Match.Economy?.UpgradeCost : null);
                 Match = Match with { Economy = PredictCurrent(new(round, money, _startMoney, level,
                     upgradeCost, now, null, 0, Match.Economy?.Incomes ?? [], null, "none")) };
-                if (roundChanged) RecomputeTracking();
+                if (roundChanged) RecomputeTracking(triggerAdvice: false);
                 Changed?.Invoke("match", Match);
             }
         }
@@ -190,11 +195,19 @@ public sealed partial class HostApi
         {
             _ = Task.Run(() =>
             {
-                var advice = BuildAdaptAdvice(pending.State, pending.Page, pending.Round);
-                lock (_historyGate)
+                try
                 {
-                    if (pending.Generation == _matchReadingGeneration && _observedRound == pending.Round)
-                        PublishAdaptAdvice(advice);
+                    var advice = BuildAdaptAdvice(pending.State, pending.Page, pending.Round);
+                    lock (_historyGate)
+                    {
+                        if (pending.Generation == _matchReadingGeneration && _observedRound == pending.Round)
+                            PublishAdaptAdvice(advice);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    ASPAssistant.Core.AppLogger.Error("AdaptAdvice",
+                        $"AlphaArk pending adapt advice failed (round={pending.Round}, gen={pending.Generation}): {ex.Message}", ex);
                 }
             });
         }
