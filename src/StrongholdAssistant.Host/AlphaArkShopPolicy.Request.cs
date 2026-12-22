@@ -16,7 +16,10 @@ internal sealed record AlphaArkRankBuildResult(
     int BoardCount,
     string Map,
     List<string> MissingInputs,
-    string? FatalReason);
+    string? FatalReason)
+{
+    public Dictionary<int, int> ObservedPrices { get; init; } = [];
+}
 
 internal sealed partial class AlphaArkShopPolicy
 {
@@ -145,7 +148,8 @@ internal sealed partial class AlphaArkShopPolicy
         ShopContext context,
         AlphaArkCatalog catalog,
         AlphaArkModelMetadata metadata,
-        IReadOnlyDictionary<string, string> covenantIdToName)
+        IReadOnlyDictionary<string, string> covenantIdToName,
+        string? variant = null)
     {
         var missing = new List<string>();
         void NoteMissing(string key)
@@ -345,6 +349,21 @@ internal sealed partial class AlphaArkShopPolicy
         var shopIdxToCardName = new Dictionary<int, string>();
         var shop = new JsonArray();
         int? promoWidth = null;
+        var observedPrices = new Dictionary<int, int>();
+
+        void AddShopCard(int index, MatchCard card, string kind, string name)
+        {
+            shopIdxToCardName[index] = name;
+            var row = new JsonObject { ["idx"] = index, ["kind"] = kind, ["name"] = name };
+            if (card.Price.Value is int price and >= 0)
+            {
+                observedPrices[index] = price;
+                // alphaark_policy.py:588–595: only this variant/band accepts an operator price override.
+                if (variant == "alphaark_bloodwolf" && band == "band_kjerag" && kind == "operator")
+                    row["price"] = price;
+            }
+            shop.Add(row);
+        }
 
         if (includeShop && context.IsPromoOffer)
         {
@@ -366,13 +385,7 @@ internal sealed partial class AlphaArkShopPolicy
                 }
 
                 alphaIdxToPhysicalSlot[promoIdx] = physicalSlot;
-                shopIdxToCardName[promoIdx] = cardName!;
-                shop.Add(new JsonObject
-                {
-                    ["idx"] = promoIdx,
-                    ["kind"] = kind!,
-                    ["name"] = cardName!
-                });
+                AddShopCard(promoIdx, card, kind!, cardName!);
                 promoIdx++;
             }
 
@@ -425,16 +438,7 @@ internal sealed partial class AlphaArkShopPolicy
                 }
 
                 readableShopCount++;
-                var cardObj = new JsonObject
-                {
-                    ["idx"] = alphaIdx,
-                    ["kind"] = kind!,
-                    ["name"] = cardName!
-                };
-                if (card.Price.Value is int price and >= 0)
-                    cardObj["price"] = price;
-                shop.Add(cardObj);
-                shopIdxToCardName[alphaIdx] = cardName!;
+                AddShopCard(alphaIdx, card, kind!, cardName!);
             }
 
             if (nonBoughtActiveCount > 0 && readableShopCount == 0)
@@ -518,8 +522,18 @@ internal sealed partial class AlphaArkShopPolicy
         }
         if (cap is int capVal)
             request["cap"] = capVal;
+        if (context.DeployableTiles is { Count: > 0 } deployableTiles)
+        {
+            var tilesArr = new JsonArray();
+            foreach (var (col, row, isHigh) in deployableTiles)
+                tilesArr.Add(new JsonArray(col, row, isHigh));
+            request["tiles"] = tilesArr;
+        }
 
-        return new(request, alphaIdxToPhysicalSlot, uidToName, uidToCell, uidToBagName, shopIdxToCardName, occupiedBenchCols, boardCount, map, missing, null);
+        return new(request, alphaIdxToPhysicalSlot, uidToName, uidToCell, uidToBagName, shopIdxToCardName, occupiedBenchCols, boardCount, map, missing, null)
+        {
+            ObservedPrices = observedPrices
+        };
     }
 
     internal static AlphaArkRankBuildResult BuildRankRequest(
@@ -527,9 +541,10 @@ internal sealed partial class AlphaArkShopPolicy
         ShopContext context,
         AlphaArkCatalog catalog,
         IReadOnlyDictionary<string, string> covenantIdToName,
-        AlphaArkModelMetadata metadata) =>
+        AlphaArkModelMetadata metadata,
+        string? variant = null) =>
         BuildSeatRequest("rank", explicitRound: null, requireEconomy: true, includeShop: true,
-            state, context, catalog, metadata, covenantIdToName);
+            state, context, catalog, metadata, covenantIdToName, variant);
 
     private static JsonObject BuildLayoutRequest(
         JsonObject sourceRequest,
@@ -563,27 +578,27 @@ internal sealed partial class AlphaArkShopPolicy
         return layoutReq;
     }
 
-    internal static (JsonObject? Request, int ReadableCardCount, List<string> MissingInputs, string? FatalReason) BuildCardRequest(
-        MatchState state,
-        ShopContext context,
-        AdaptReading page,
-        int round,
-        AlphaArkCatalog catalog,
-        IReadOnlyDictionary<string, string> covenantIdToName,
-        AlphaArkModelMetadata metadata)
+    internal static (JsonObject? Request, int[] Slots, List<string> MissingInputs, string? FatalReason) BuildCardRequest(
+        MatchState state, AdaptReading page, AlphaArkModelMetadata metadata, AlphaArkRankBuildResult? previous = null)
     {
-        var seat = BuildSeatRequest("card", explicitRound: round, requireEconomy: false, includeShop: false,
-            state, context, catalog, metadata, covenantIdToName);
-        if (seat.Request is null)
-            return (null, 0, seat.MissingInputs, seat.FatalReason);
-
+        List<string> missing = previous is null ? [] : [.. previous.MissingInputs];
+        if (page.Cards.Length > MaxCardChoices || page.IsCoop && page.Availability is null
+            || page.Availability is { } flags && flags.Length != page.Cards.Length)
+            return (null, [], missing, "availability");
         var cardsArr = new JsonArray();
-        int readable = 0;
-        for (int i = 0; i < page.Cards.Length && i < MaxCardChoices; i++)
+        var slots = new List<int>();
+        for (int i = 0; i < page.Cards.Length; i++)
         {
+            if (page.Availability is { } availability)
+            {
+                if (availability[i] is null)
+                    return (null, [], missing, "availability");
+                if (availability[i] == false)
+                    continue;
+            }
             var card = page.Cards[i];
             if (card is null || string.IsNullOrEmpty(card.Id))
-                return (null, 0, seat.MissingInputs, "noReadableCards");
+                return (null, [], missing, "noReadableCards");
 
             if (page.Family == "bounty" && metadata.BountiesById.TryGetValue(card.Id, out var bm))
             {
@@ -598,7 +613,7 @@ internal sealed partial class AlphaArkShopPolicy
                 if (!string.IsNullOrEmpty(bm.EnemyKey))
                     obj["enemyKey"] = bm.EnemyKey;
                 cardsArr.Add(obj);
-                readable++;
+                slots.Add(i);
             }
             else if (page.Family == "tactic" && metadata.TacticsById.TryGetValue(card.Id, out var tm))
             {
@@ -611,7 +626,7 @@ internal sealed partial class AlphaArkShopPolicy
                 if (tm.Tier is int tacticTier)
                     obj["tier"] = tacticTier;
                 cardsArr.Add(obj);
-                readable++;
+                slots.Add(i);
             }
             else if (page.Family is "supply" or "shop" && metadata.ItemsById.TryGetValue(card.Id, out int itemTier))
             {
@@ -621,19 +636,40 @@ internal sealed partial class AlphaArkShopPolicy
                     ["id"] = card.Id,
                     ["tier"] = itemTier
                 });
-                readable++;
+                slots.Add(i);
             }
             else
             {
-                return (null, 0, seat.MissingInputs, "noReadableCards");
+                return (null, [], missing, "noReadableCards");
             }
         }
 
-        if (readable == 0)
-            return (null, 0, seat.MissingInputs, "noReadableCards");
+        if (slots.Count < (page.IsCoop ? 1 : 2))
+            return (null, [], missing, "noReadableCards");
 
-        seat.Request["cards"] = cardsArr;
-        return (seat.Request, readable, seat.MissingInputs, null);
+        JsonObject request;
+        if (previous?.Request is { } observed)
+            request = observed.DeepClone().AsObject();
+        else
+        {
+            if (state.Round.Value is not int round || round is < MinRound or > MaxRound
+                || state.Level.Value is not int level || level is < MinLevel or > MaxLevel
+                || state.Money.Value is not int money || money < 0 || state.Hp.Value is not int hp)
+                return (null, [], missing, "economy");
+            request = new JsonObject
+            {
+                ["api"] = AlphaArkRuntime.ExpectedApiVersion,
+                ["round"] = round,
+                ["level"] = level,
+                ["money"] = money,
+                ["hp"] = hp
+            };
+        }
+        request["op"] = "card";
+        request["cards"] = cardsArr;
+        request["shop"] = new JsonArray();
+        request["promo"] = false;
+        return (request, slots.ToArray(), missing, null);
     }
 
     private static JsonArray BuildItems(MatchEquipment[]? equipment, HashSet<string> catalogItems)

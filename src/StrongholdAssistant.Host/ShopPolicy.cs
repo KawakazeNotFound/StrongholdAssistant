@@ -12,7 +12,9 @@ internal sealed record ShopAction(
     string? Label = null,
     string? Intent = null,
     string? IntentDetail = null,
-    FieldCell? TargetCell = null);
+    FieldCell? TargetCell = null,
+    int? BagSlot = null,
+    string? ItemName = null);
 internal sealed record ShopPreference(double TopShare, double? LogitGap, int LegalCount);
 internal sealed record ShopAdviceCandidate(string Kind, string Label, double Share);
 internal sealed record ShopAdviceStep(string Kind, string Label);
@@ -26,7 +28,8 @@ internal sealed record ShopContext(int? InitialHp, string? Main, string? Second,
     int? EquipmentSlot = null, bool RoundActionsComplete = false, int Sells = 0, int? FreeRefreshCount = null,
     bool IsPromoOffer = false,
     IReadOnlyList<AlphaArkUnitMoveRecord>? RoundFielded = null,
-    IReadOnlyList<AlphaArkUnitMoveRecord>? RoundBenched = null);
+    IReadOnlyList<AlphaArkUnitMoveRecord>? RoundBenched = null,
+    IReadOnlyList<(int Col, int Row, bool IsHigh)>? DeployableTiles = null);
 
 internal sealed class ShopObservation
 {

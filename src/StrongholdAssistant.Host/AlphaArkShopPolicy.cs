@@ -26,6 +26,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
     private const int BenchUidBase = 100;
     private const int BagUidBase = 300;
     private const int DefaultMaxFoldedSteps = 12;
+    private const int MaxFoldedLinkSteps = 8;
     private const int MaxPredictBudgetMs = 2500;
     private const int MaxMidshopFieldLayouts = 2;
     private const int RoundSeedMultiplier = 1009;
@@ -39,7 +40,18 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
     private string? _activeKey;
     private bool _disposed;
 
-    internal void ClearLayoutCache() => _layoutCache.Clear();
+    private int _matchGeneration;
+    private AlphaArkRankBuildResult? _lastSeat;
+
+    internal void ResetMatch()
+    {
+        lock (_gate)
+        {
+            _matchGeneration++;
+            _lastSeat = null;
+        }
+        _layoutCache.Clear();
+    }
 
     private AlphaArkProcess? GetOrStartProcess(string variant, string variantDir)
     {
@@ -51,6 +63,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             {
                 _activeProcess?.Dispose();
                 var descriptor = AlphaArkRuntime.GetDescriptor(variant)!;
+                _lastSeat = null;
                 _activeProcess = new AlphaArkProcess(descriptor, variantDir);
                 _activeKey = key;
             }
@@ -92,14 +105,25 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         IReadOnlyDictionary<string, string>? operatorNameToCharId = null,
         Func<bool>? isStale = null)
     {
+        int generation;
+        lock (_gate) generation = _matchGeneration;
         var (process, catalog, metadata, errorReason) = TryAcquireEngineContext(variant, configuredDir, "Catalog failed for");
         if (process is null || catalog is null || metadata is null)
             return new(revision, variant, "unavailable", [errorReason!], null, null);
 
-        var built = BuildRankRequest(state, context, catalog, covenantIdToName, metadata);
+        var built = BuildRankRequest(state, context, catalog, covenantIdToName, metadata, variant);
         if (built.Request is null)
             return new(revision, variant, "unavailable", built.MissingInputs.ToArray(), null, null);
 
+        if (isStale?.Invoke() == true)
+            return new(revision, variant, "unavailable", ["stale"], null, null);
+        lock (_gate)
+        {
+            if (_disposed || generation != _matchGeneration || process != _activeProcess)
+                return new(revision, variant, "unavailable", ["stale"], null, null);
+            // Only an observed seat belongs here, never a speculative link, placement or buy step.
+            _lastSeat = built;
+        }
         return EvaluateRankAdvice(revision, variant, process, metadata, built, operatorNameToCharId, endLayoutLabel: null, _layoutCache, isStale);
     }
 
@@ -182,6 +206,20 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         if (ranked.Length == 0)
             return new(revision, variant, "unavailable", [.. built.MissingInputs, "onlyEndRound"], null, null);
 
+        // AlphaArk 的 Act::Link(source, target) 是引擎内部纯内存摆位关联记录（游戏里没有“建立连携”按钮，
+        // 上游 alphaark_live.py 也是直接写入 links 后继续推理）；自动折算掉虚拟 link 步并把 links 传给后续 rank/layout。
+        (built, rankResult, ranked) = FoldInternalLinkSteps(built, rankResult, ranked, req => process.Call(req), isStale, budget);
+        if (isStale?.Invoke() == true)
+            return new(revision, variant, "unavailable", ["stale"], null, null);
+        if (ranked.Length == 0)
+            return new(revision, variant, "unavailable", [.. built.MissingInputs, "onlyEndRound"], null, null);
+
+        bool IsVerifiedPurchase(JsonElement row) => GetActionKind(row) is not ("buy" or "offer")
+            || (ResolveAuthoritativeCardPrice(row, built) is int price
+                && built.Request!["money"]?.GetValue<int>() is int money && price <= money);
+        if (!IsVerifiedPurchase(ranked[0]))
+            return new(revision, variant, "unavailable", [.. built.MissingInputs, "shopPrice"], null, null);
+
         double maxLogit = ranked[0].GetProperty("logit").GetDouble();
         double sumExp = ranked.Sum(el => Math.Exp(el.GetProperty("logit").GetDouble() - maxLogit));
         double Share(JsonElement el) => Math.Exp(el.GetProperty("logit").GetDouble() - maxLogit) / sumExp;
@@ -257,7 +295,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             topMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant,
                 fieldUid: null, layoutCache, isStale, budget, out _);
         }
-        var candidates = ranked.Take(3)
+        var candidates = ranked.Where(IsVerifiedPurchase).Take(3)
             .Select(el =>
             {
                 var (mapped, _) = MapAction(el, built, operatorNameToCharId, process, enrichLayout: false, layoutCache: layoutCache, variant: variant);
@@ -279,14 +317,79 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             placementPhase);
     }
 
+    internal static (AlphaArkRankBuildResult Built, JsonElement RankResult, JsonElement[] Ranked) FoldInternalLinkSteps(
+        AlphaArkRankBuildResult built,
+        JsonElement initialRankResult,
+        JsonElement[] initialRanked,
+        Func<System.Text.Json.Nodes.JsonObject, JsonElement> callEngine,
+        Func<bool>? isStale = null,
+        Stopwatch? budget = null)
+    {
+        var curBuilt = built;
+        var curResult = initialRankResult;
+        var curRanked = initialRanked;
+        if (curBuilt.Request is null || curRanked.Length == 0 || GetActionKind(curRanked[0]) != "link")
+            return (curBuilt, curResult, curRanked);
+
+        System.Text.Json.Nodes.JsonObject? simReq = null;
+        var seenSources = new HashSet<int>();
+        for (int step = 0; step < MaxFoldedLinkSteps; step++)
+        {
+            if (curRanked.Length == 0 || GetActionKind(curRanked[0]) != "link")
+                break;
+            if (isStale?.Invoke() == true || IsBudgetExceeded(budget))
+                break;
+            var (sourceUid, targetUid) = GetActionLinkUids(curRanked[0]);
+            if (sourceUid < 0 || targetUid < 0 || !seenSources.Add(sourceUid))
+                break;
+
+            simReq ??= curBuilt.Request.DeepClone().AsObject();
+            var links = simReq["links"] as System.Text.Json.Nodes.JsonArray ?? new System.Text.Json.Nodes.JsonArray();
+            simReq["links"] = links;
+            bool replaced = false;
+            for (int i = 0; i < links.Count; i++)
+            {
+                if (links[i] is System.Text.Json.Nodes.JsonArray pair && pair.Count >= 2
+                    && pair[0] is System.Text.Json.Nodes.JsonValue sv && sv.TryGetValue<int>(out int existingSrc)
+                    && existingSrc == sourceUid)
+                {
+                    links[i] = new System.Text.Json.Nodes.JsonArray(sourceUid, targetUid);
+                    replaced = true;
+                    break;
+                }
+            }
+            if (!replaced)
+                links.Add(new System.Text.Json.Nodes.JsonArray(sourceUid, targetUid));
+            // 同步写入 alphaark_cpu.rs:420 要求的 linked 掩码，防止同一源干员在后续 rank 中反复切换目标死循环。
+            var linked = simReq["linked"] as System.Text.Json.Nodes.JsonArray ?? new System.Text.Json.Nodes.JsonArray();
+            simReq["linked"] = linked;
+            if (!ReadIntSet(linked).Contains(sourceUid))
+                linked.Add(sourceUid);
+            IncrementSteps(simReq);
+
+            JsonElement nextResult;
+            try { nextResult = callEngine(simReq); }
+            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
+            {
+                AppLogger.Warn("AlphaArk", $"Fold link step {step + 1} failed: {ex.Message}");
+                break;
+            }
+            var nextRanked = SortRanked(nextResult);
+            if (nextRanked.Length == 0)
+                break;
+            curBuilt = curBuilt with { Request = simReq };
+            curResult = nextResult;
+            curRanked = nextRanked;
+        }
+        return (curBuilt, curResult, curRanked);
+    }
+
     public AdaptAdvice PredictCards(
         string variant,
         string? configuredDir,
         MatchState state,
-        ShopContext context,
         AdaptReading page,
-        int round,
-        IReadOnlyDictionary<string, string> covenantIdToName)
+        int round)
     {
         string engineLabel = AlphaArkRuntime.GetDescriptor(variant)?.Label ?? variant;
         var baseCards = page.Cards.Select((c, i) => new AdaptCard(i, c?.Id, c?.Name, c?.Desc, null, null, null)).ToArray();
@@ -306,8 +409,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
 
         if (round is < MinRound or > MaxRound)
             return Unavailable("当前回合未识别，无法推荐");
-        if (state.Level.Value is not int level || level is < MinLevel or > MaxLevel)
-            return Unavailable("尚未读到商店等级，进一次休整画面后即可推荐");
+
 
         var status = AlphaArkRuntime.CheckStatus(variant, configuredDir);
         if (!status.Available || status.Directory is null)
@@ -317,23 +419,17 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         if (process is null)
             return Unavailable("AlphaArk 引擎已关闭");
 
-        AlphaArkCatalog catalog;
-        try { catalog = process.EnsureCatalog(); }
-        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
-        {
-            AppLogger.Error("AlphaArk", $"Catalog failed for card op ({variant}): {ex.Message}");
-            return Unavailable("AlphaArk 初始化失败");
-        }
-
         var metadata = AlphaArkModelMetadata.Load(status.Directory);
-        var (cardReq, _, missing, fatal) = BuildCardRequest(state, context, page, round, catalog, covenantIdToName, metadata);
+        AlphaArkRankBuildResult? previous;
+        lock (_gate) previous = process == _activeProcess ? _lastSeat : null;
+        var (cardReq, slots, missing, fatal) = BuildCardRequest(state, page, metadata, previous);
         if (cardReq is null)
         {
             string reason = fatal switch
             {
-                "units" => "场上或备战区尚未识别，先识别场上后再查看推荐",
+                "availability" => "无法核实机变选项是否可选，请手动选择",
                 "noReadableCards" => "当前选项未能识别或不在模型目录中",
-                "economy" => "尚未读到当前回合或商店等级",
+                "economy" => "尚未读到完整的回合、等级、余额或生命值",
                 _ => "当前状态不足以进行选项推荐"
             };
             return Unavailable(reason, missing);
@@ -350,12 +446,16 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         if (!result.TryGetProperty("ranked", out var rankedEl) || rankedEl.ValueKind != JsonValueKind.Array)
             return Unavailable("AlphaArk 返回结果格式异常", missing);
 
-        var ranked = rankedEl.EnumerateArray()
-            .Select(el => el.Clone())
-            .Where(el => el.TryGetProperty("idx", out var iEl) && iEl.ValueKind == JsonValueKind.Number
-                && el.TryGetProperty("logit", out var lEl) && lEl.ValueKind == JsonValueKind.Number && double.IsFinite(lEl.GetDouble()))
-            .OrderByDescending(el => el.GetProperty("logit").GetDouble())
-            .ToArray();
+        var seen = new HashSet<int>();
+        foreach (var row in rankedEl.EnumerateArray())
+        {
+            if (row.ValueKind != JsonValueKind.Object || GetActionKind(row) != "card"
+                || !row.TryGetProperty("idx", out var index) || index.ValueKind != JsonValueKind.Number
+                || !index.TryGetInt32(out int ordinal) || ordinal < 0 || ordinal >= slots.Length || !seen.Add(ordinal)
+                || !row.TryGetProperty("logit", out var score) || score.ValueKind != JsonValueKind.Number || !double.IsFinite(score.GetDouble()))
+                return Unavailable("AlphaArk 返回了无效的机变选项", missing);
+        }
+        var ranked = SortRanked(result);
 
         if (ranked.Length == 0)
             return Unavailable("没有可用的推荐结果", missing);
@@ -365,8 +465,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         int rank = 0;
         foreach (var el in ranked)
         {
-            int idx = el.GetProperty("idx").GetInt32();
-            if (idx < 0 || idx >= baseCards.Length) continue;
+            int idx = slots[GetActionIdx(el)];
             double logit = el.GetProperty("logit").GetDouble();
             double share = Math.Exp(logit - maxLogit) / sumExp;
             baseCards[idx] = baseCards[idx] with { ClearRate = null, ReachedRound = null, Rank = ++rank, Logit = logit, Share = share };

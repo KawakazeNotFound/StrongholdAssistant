@@ -17,6 +17,7 @@ internal sealed record AlphaArkCatalog(HashSet<string> Operators, HashSet<string
 
 internal sealed record AlphaArkBountyMeta(string Id, int Tier, int Coin, string Payout, string? EnemyKey);
 internal sealed record AlphaArkTacticMeta(string Id, int? Tier, string TacticKind);
+internal sealed record AlphaArkBandMeta(string Id, string[] BondIds, string[] InactiveModes);
 
 internal sealed class AlphaArkModelMetadata
 {
@@ -28,6 +29,7 @@ internal sealed class AlphaArkModelMetadata
     public required Dictionary<string, int> ItemsById { get; init; }
     public required Dictionary<string, Dictionary<int, int>> ShopWidthByMode { get; init; }
     public Dictionary<(string Name, bool Elite), int> SellPricesByOperator { get; init; } = [];
+    public Dictionary<string, AlphaArkBandMeta> BandsById { get; init; } = [];
 
     public int? ResolveSellPrice(string? name, bool? elite)
     {
@@ -231,6 +233,30 @@ internal sealed class AlphaArkModelMetadata
             }
         }
 
+        var bandsById = new Dictionary<string, AlphaArkBandMeta>(StringComparer.Ordinal);
+        string bandsPath = Path.Combine(dataDir, "bands.json");
+        if (File.Exists(bandsPath))
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(bandsPath, Encoding.UTF8));
+            if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var prop in doc.RootElement.EnumerateObject())
+                {
+                    var obj = prop.Value;
+                    if (obj.ValueKind != JsonValueKind.Object) continue;
+                    string[] bondIds = obj.TryGetProperty("bondIds", out var bEl) && bEl.ValueKind == JsonValueKind.Array
+                        ? bEl.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String)
+                            .Select(x => x.GetString()!).Where(s => s.Length > 0).ToArray()
+                        : [];
+                    string[] inactiveModes = obj.TryGetProperty("inactiveModeIds", out var imEl) && imEl.ValueKind == JsonValueKind.Array
+                        ? imEl.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String)
+                            .Select(x => x.GetString()!).Where(s => s.Length > 0).ToArray()
+                        : [];
+                    bandsById[prop.Name] = new(prop.Name, bondIds, inactiveModes);
+                }
+            }
+        }
+
         return new AlphaArkModelMetadata
         {
             ValidMaps = validMaps,
@@ -240,7 +266,8 @@ internal sealed class AlphaArkModelMetadata
             TacticsById = tacticsById,
             ItemsById = itemsById,
             ShopWidthByMode = shopWidthByMode,
-            SellPricesByOperator = sellPricesByOperator
+            SellPricesByOperator = sellPricesByOperator,
+            BandsById = bandsById
         };
     }
 }
@@ -267,6 +294,26 @@ internal static class AlphaArkRuntime
 
     internal static AlphaArkEngineDescriptor? GetDescriptor(string? variant) =>
         Descriptors.FirstOrDefault(d => string.Equals(d.Id, variant, StringComparison.Ordinal));
+
+    // 对齐上游 stronghold_maa/agent/coop_support.py（COOP_ALPHAARK_DEFAULT_FALLBACKS / COOP_BLOODWOLF_DEFAULT_FALLBACKS）。
+    internal static readonly string[] DefaultStrategyPriority =
+    [
+        "band_bonus", "band_amiya", "band_ioleta", "band_sarkazb", "band_weakness",
+        "band_cannot", "band_smith", "band_lmlee", "band_harold", "band_damaztic",
+        "band_jesica", "band_kjerag", "band_mlynar", "band_pepe", "band_bond"
+    ];
+
+    internal static readonly string[] BloodwolfStrategyPriority =
+    [
+        "band_bonus", "band_amiya", "band_ioleta", "band_sarkazb", "band_weakness",
+        "band_harold", "band_damaztic", "band_cannot", "band_smith", "band_lmlee",
+        "band_jesica", "band_kjerag", "band_mlynar", "band_pepe", "band_bond"
+    ];
+
+    internal static IReadOnlyList<string> GetDefaultStrategyPriority(string? variant) =>
+        string.Equals(variant, "alphaark_bloodwolf", StringComparison.Ordinal)
+            ? BloodwolfStrategyPriority
+            : DefaultStrategyPriority;
 
     internal static bool IsAlphaArkEngine(string? engineId) => GetDescriptor(engineId) is not null;
 

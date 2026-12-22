@@ -61,6 +61,10 @@ internal sealed partial class AlphaArkShopPolicy
         (item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1,
          item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1);
 
+    private static (int SourceUid, int TargetUid) GetActionLinkUids(JsonElement item) =>
+        (item.TryGetProperty("source", out var sEl) && sEl.ValueKind == JsonValueKind.Number ? sEl.GetInt32() : -1,
+         item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1);
+
     private static string FormatOperatorRef(
         int uid,
         string opName,
@@ -200,7 +204,20 @@ internal sealed partial class AlphaArkShopPolicy
                 return ("equip", null, opName, label);
             }
             case "link":
-                return ("link", null, null, "建立连携");
+            {
+                var (sourceUid, targetUid) = GetActionLinkUids(item);
+                string? srcName = uidToOperatorName.GetValueOrDefault(sourceUid);
+                string? dstName = uidToOperatorName.GetValueOrDefault(targetUid);
+                string? srcRef = srcName is not null ? FormatOperatorRef(sourceUid, srcName, uidToOperatorName, uidToCell, request) : null;
+                string? dstRef = dstName is not null ? FormatOperatorRef(targetUid, dstName, uidToOperatorName, uidToCell, request) : null;
+                string label = (srcRef, dstRef) switch
+                {
+                    (not null, not null) => $"摆位关联 {srcRef} → {dstRef}",
+                    (not null, null) => $"摆位关联 {srcRef}",
+                    _ => "摆位关联"
+                };
+                return ("link", null, dstName ?? srcName, label);
+            }
             case "offer":
             {
                 int alphaIdx = GetActionIdx(item);
@@ -300,9 +317,11 @@ internal sealed partial class AlphaArkShopPolicy
             }
             case "equip":
             {
-                var (_, targetUid) = GetActionEquipUids(item);
+                var (itemUid, targetUid) = GetActionEquipUids(item);
+                int? bagSlot = itemUid >= BagUidBase && itemUid < BagUidBase + BagSlots ? itemUid - BagUidBase : null;
+                string? itemName = built.UidToBagName.GetValueOrDefault(itemUid);
                 FieldCell? targetCell = built.UidToCell.TryGetValue(targetUid, out var fc) ? fc : null;
-                return (new("equip", null, targetName, label, TargetCell: targetCell), null);
+                return (new("equip", null, targetName, label, TargetCell: targetCell, BagSlot: bagSlot, ItemName: itemName), null);
             }
             case "end":
             {

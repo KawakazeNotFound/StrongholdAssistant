@@ -22,6 +22,8 @@ internal sealed partial class AlphaArkShopPolicy
 
         if (stopAction is { } el)
         {
+            if (GetActionKind(el) is "buy" or "offer" && ResolveAuthoritativeCardPrice(el, built) is null)
+                return null;
             var (mappedKind, _, _, mappedLabel) = DescribeAction(
                 el,
                 built.AlphaIdxToPhysicalSlot,
@@ -40,8 +42,6 @@ internal sealed partial class AlphaArkShopPolicy
             "level" => [new ShopAdviceStep("upgrade", "升级调度中心")],
             "freeze" => [new ShopAdviceStep("freeze", "冻结商店")],
             "link" => [new ShopAdviceStep("link", "建立连携")],
-            "buy" => [new ShopAdviceStep("buy", "购买商店卡")],
-            "offer" => [new ShopAdviceStep("offer", "免费选择")],
             "sell" => [new ShopAdviceStep("sell", "卖出干员")],
             "equip" => [new ShopAdviceStep("equip", "装备道具")],
             _ => null
@@ -200,8 +200,7 @@ internal sealed partial class AlphaArkShopPolicy
                     || !ctx.ShopIdxToKind.TryGetValue(nextIdx, out string? nextCardKind)
                     || !ctx.ShopIdxToName.TryGetValue(nextIdx, out string? nextCardName))
                     break;
-                var nextCardObj = FindShopCardByIdx(ctx.SimShop, nextIdx);
-                int? nextPrice = ResolveAuthoritativeCardPrice("buy", nextTop, nextCardObj);
+                int? nextPrice = ResolveAuthoritativeCardPrice(nextTop, built);
                 if (nextPrice is not int resolvedNextPrice)
                     break;
                 if (!TryApplyBuyEconomyAndShop(ctx, "buy", nextIdx, resolvedNextPrice))
@@ -276,7 +275,7 @@ internal sealed partial class AlphaArkShopPolicy
         if (cardKind is not ("operator" or "equipment") || string.IsNullOrEmpty(cardName))
             return (null, null, null);
 
-        if (ResolveAuthoritativeCardPrice(topKind, topItem, sourceCard) is not int resolvedPrice)
+        if (ResolveAuthoritativeCardPrice(topItem, built) is not int resolvedPrice)
             return (null, null, null);
 
         var ctx = LookaheadState.Create(built);
@@ -426,16 +425,22 @@ internal sealed partial class AlphaArkShopPolicy
         return null;
     }
 
-    private static int? ResolveAuthoritativeCardPrice(string actionKind, JsonElement actionItem, JsonObject? shopCard)
+    internal static int? ResolveAuthoritativeCardPrice(JsonElement action, AlphaArkRankBuildResult built)
     {
-        if (actionKind == "offer")
-            return 0;
-        if (actionItem.TryGetProperty("price", out var pEl) && pEl.ValueKind == JsonValueKind.Number
-            && pEl.TryGetInt32(out int actionPrice) && actionPrice >= 0)
-            return actionPrice;
-        if (shopCard?["price"] is JsonValue pv && pv.TryGetValue<int>(out int cardPrice) && cardPrice >= 0)
-            return cardPrice;
-        return null;
+        if (!action.TryGetProperty("idx", out var index) || index.ValueKind != JsonValueKind.Number
+            || !index.TryGetInt32(out int slot) || !built.ShopIdxToCardName.ContainsKey(slot)
+            || !built.AlphaIdxToPhysicalSlot.ContainsKey(slot))
+            return null;
+
+        string kind = GetActionKind(action);
+        if (built.Request?["promo"]?.GetValue<bool>() == true)
+            return kind == "offer" ? 0 : null;
+        if (kind != "buy" || !action.TryGetProperty("price", out var price) || price.ValueKind != JsonValueKind.Number
+            || !price.TryGetInt32(out int modelPrice) || modelPrice < 0)
+            return null;
+        if (built.ObservedPrices.TryGetValue(slot, out int observed) && observed != modelPrice)
+            return null;
+        return modelPrice;
     }
 
     private static bool TryApplyBuyEconomyAndShop(
