@@ -18,6 +18,8 @@ public sealed partial class FieldReader : IDisposable
     private static readonly int[] BadgeSizes = [34, 37, 40, 44];
     private readonly IOcrEngine _ocr;
     private readonly FieldEquipmentReader _equipment;
+    private readonly EquipmentBagReader _bag;
+    private FieldBagSlot[]? _lastBag;
     private readonly string[] _names;
     private readonly Lazy<SpriteModelMatcher> _occupancyModel;
     public bool? HasPithStrategy { get; set; }
@@ -47,6 +49,7 @@ public sealed partial class FieldReader : IDisposable
             _operatorTiers = catalog.RootElement.GetProperty("operators").EnumerateArray()
                 .Select(o => (o.GetProperty("name").GetString()!, o.GetProperty("tier").GetInt32())).ToArray();
         _equipment = new(directory, ocr);
+        _bag = new(directory);
         _ocr = ocr; _names = names.OrderByDescending(n => n.Length).ToArray();
         _board = new(directory);
         using var maps = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(directory, "garrison_maps.json")));
@@ -89,10 +92,11 @@ public sealed partial class FieldReader : IDisposable
     public void Dispose()
     {
         if (_occupancyModel.IsValueCreated) _occupancyModel.Value.Dispose();
+        _bag.Dispose();
         _summonMatcher?.Dispose();
         _summonOperatorMatcher?.Dispose();
     }
-    public void Reset() { _boards.Clear(); _round = null; _lastMap = null; _pendingMap = null; _lastCamera = null; _lastCameraSize = default; _frameSize = null; KnownMap = null; _shopCards.Clear(); Summons = []; }
+    public void Reset() { _boards.Clear(); _round = null; _lastMap = null; _pendingMap = null; _lastCamera = null; _lastCameraSize = default; _frameSize = null; KnownMap = null; _shopCards.Clear(); Summons = []; _lastBag = null; }
 
     // 就绪控件可能露在外部窗口旁；棋盘中大面积连续的中性纯色不是地形纹理。
     internal static (bool Obscured, bool Detail, bool ConfirmationCandidate) InspectSurface(byte[] frame)
@@ -139,6 +143,7 @@ public sealed partial class FieldReader : IDisposable
         using var timing = FieldRecognitionTiming.Measure("reader");
         OverlayGeometry = null;
         _frameGeometry = null;
+        _lastBag = null;
         if (economy is not { IsRest: true }) return new(at, false, null, economy?.Round, new Dictionary<FieldCell, int>());
         if (_round != economy.Round) { _boards.Clear(); _round = economy.Round; }
         using var stream = new MemoryStream(frame);
@@ -244,7 +249,7 @@ public sealed partial class FieldReader : IDisposable
         else if (readShop) _shopCards.Clear();
         return new(at, true, resultMap, economy.Round, cells,
             cards, economy.Money) { PanelOperator = drag, Equipment = equipment,
-                Sprites = ReadSprites(boardFrame, cells), Geometry = _frameGeometry, Summons = Summons };
+                Sprites = ReadSprites(boardFrame, cells), Geometry = _frameGeometry, Summons = Summons, Bag = _lastBag };
     }
 
     private static bool HasDetailPanel(Bitmap bitmap, double scale)
@@ -458,6 +463,10 @@ public sealed partial class FieldReader : IDisposable
         OverlayGeometry = new(projection, anchors.ToDictionary(p => p.Key, p => (p.Value.X / width, p.Value.Y / height)), matchedBadges);
         ReadSummons(spriteImage, cells);
         foreach (var summon in Summons) matchedBadges.Remove(new(summon.Zone, summon.Col, summon.Row));
+        var occupiedBenchFeet = cells.Where(p => p.Key.Zone == "bench" && p.Value > 0 && _cellGeometry.ContainsKey(p.Key))
+            .Select(p => (_cellGeometry[p.Key].FootX, _cellGeometry[p.Key].FootY))
+            .ToArray();
+        _lastBag = _bag.Read(spriteImage, projection, occupiedBenchFeet);
         return cells;
     }
 

@@ -13,6 +13,7 @@ public sealed partial class FieldTracker
     public FieldState? State { get; private set; }
     private readonly Dictionary<FieldCell, FieldUnit> _units = new();
     private readonly Dictionary<FieldCell, FieldSummon> _summons = new();
+    private FieldBagSlot[]? _bag;
     private SummonDefinition[] _summonDefinitions = [];
     public void ConfigureSummons(SummonDefinition[] definitions) => _summonDefinitions = definitions;
     // 尚未被占用识别证实的手动添加，不参与漏读过期。
@@ -35,6 +36,7 @@ public sealed partial class FieldTracker
         _money = _dragMoney = null; _battle = false;
         _manualOnly.Clear();
         _summons.Clear();
+        _bag = null;
         _lastRecognitionLog = null;
     }
 
@@ -156,9 +158,15 @@ public sealed partial class FieldTracker
             foreach (var summon in o.Summons)
                 _summons[new(summon.Zone, summon.Col, summon.Row)] = summon;
         }
+        bool bagChanged = false;
+        if (o.MainScreen && o.IsRest && o.Bag is not null)
+        {
+            bagChanged = _bag is null || !_bag.SequenceEqual(o.Bag);
+            _bag = o.Bag;
+        }
         if (!triggered)
         {
-            return o.Summons is not null && Publish(o.MapId ?? State?.MapId, o.Round, o.At);
+            return (o.Summons is not null || bagChanged) && Publish(o.MapId ?? State?.MapId, o.Round, o.At);
         }
         RestoreMissing(o);
         var before = _beforeDrag ?? new(_units);
@@ -332,6 +340,16 @@ public sealed partial class FieldTracker
                 cells.Add($"场上({col},{row})={Describe(new("board", col, row))}");
         for (int col = 1; col <= 10; col++)
             cells.Add($"整备({col})={Describe(new("bench", col, 0))}");
+        if (_bag is { Length: > 0 })
+        {
+            foreach (var b in _bag.OrderBy(x => x.Slot))
+            {
+                string label = b.Occluded ? "遮挡"
+                    : b.Name is not null ? $"{b.Name}({b.Confidence.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)})"
+                    : $"未知({b.Confidence.ToString("F2", System.Globalization.CultureInfo.InvariantCulture)})";
+                cells.Add($"装备栏({b.Slot + 1})={label}");
+            }
+        }
         string line = $"回合={o.Round?.ToString() ?? "?"} {string.Join(" ", cells)}";
         if (line == _lastRecognitionLog) return;
         _lastRecognitionLog = line;
@@ -382,8 +400,9 @@ public sealed partial class FieldTracker
                 return s with { Owner = owners.Length == 1 ? owners[0] : null };
             }).OrderBy(s => s.Zone).ThenBy(s => s.Row).ThenBy(s => s.Col).ToArray();
         if (State is { } old && old.MapId == map && old.Round == round && SameUnits(old.Units, units) && old.Log.SequenceEqual(_log) && old.Roster.SequenceEqual(_roster.Values)
-            && (old.Summons ?? []).SequenceEqual(summons)) return false;
-        State = new(map, round, at.ToString("O"), units, _log.ToArray()) { Roster = _roster.Values.ToArray(), Summons = summons };
+            && (old.Summons ?? []).SequenceEqual(summons)
+            && (old.Bag is null ? _bag is null : _bag is not null && old.Bag.SequenceEqual(_bag))) return false;
+        State = new(map, round, at.ToString("O"), units, _log.ToArray()) { Roster = _roster.Values.ToArray(), Summons = summons, Bag = _bag };
         return true;
     }
 }

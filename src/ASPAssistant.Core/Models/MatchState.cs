@@ -31,6 +31,14 @@ public sealed record MatchEquipment
     public MatchFact<bool?> Elite { get; init; } = MatchFact<bool?>.Unknown;
 }
 
+public sealed record MatchBagSlot
+{
+    public MatchFact<int?> Slot { get; init; } = MatchFact<int?>.Unknown;
+    public MatchFact<MatchEntity?> Item { get; init; } = MatchFact<MatchEntity?>.Unknown;
+    public MatchFact<bool?> Elite { get; init; } = MatchFact<bool?>.Unknown;
+    public MatchFact<bool?> Occluded { get; init; } = MatchFact<bool?>.Unknown;
+}
+
 public sealed record MatchUnit
 {
     public MatchFact<string?> Zone { get; init; } = MatchFact<string?>.Unknown;
@@ -76,6 +84,7 @@ public sealed record MatchState
     public MatchFact<int?> RefreshCost { get; init; } = MatchFact<int?>.Unknown;
     public MatchFact<bool?> Frozen { get; init; } = MatchFact<bool?>.Unknown;
     public MatchFact<MatchUnit[]?> Units { get; init; } = MatchFact<MatchUnit[]?>.Unknown;
+    public MatchFact<MatchBagSlot[]?> Bag { get; init; } = MatchFact<MatchBagSlot[]?>.Unknown;
     public MatchCard[] Shop { get; init; } = Enumerable.Range(0, 6).Select(_ => new MatchCard()).ToArray();
 }
 

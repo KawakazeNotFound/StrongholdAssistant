@@ -11,9 +11,11 @@ public sealed partial record FieldUnit(string Zone, int Col, int Row, int Tier, 
 }
 public sealed record FieldEvent(string At, string Kind, string? Operator, FieldCell? From, FieldCell? To);
 public sealed record FieldSummon(string Zone, int Col, int Row, string Name, string? Owner);
+public sealed record FieldBagSlot(int Slot, string? Name, bool? Elite, bool Occluded, double Confidence);
 public sealed partial record FieldState(string? MapId, int? Round, string UpdatedAt, FieldUnit[] Units, FieldEvent[] Log)
 {
     public FieldSummon[]? Summons { get; init; }
+    public FieldBagSlot[]? Bag { get; init; }
 }
 
 // 缺失的格子代表不可见；明确的 0 才代表空格。拖动期间冻结占用。
@@ -24,4 +26,5 @@ public sealed partial record FieldObservation(DateTimeOffset At, bool IsRest, st
     public string? PanelOperator { get; init; }
     public FieldEquipment[]? Equipment { get; init; }
     public FieldSummon[]? Summons { get; init; }
+    public FieldBagSlot[]? Bag { get; init; }
 }
