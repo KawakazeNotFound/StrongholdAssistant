@@ -707,13 +707,54 @@ export const mockApi: Api = {
     boardListeners.add(cb)
     return () => boardListeners.delete(cb)
   },
-  // ?advice 演示商店建议：买第 2 格；?advice=off 演示没追踪阵容时的暂停原因
+  // ?advice 演示商店建议（含 action.label / preference / candidates / value）；
+  // ?advice=off 演示 garrison-sp3 暂停原因；?advice=alphaark 演示 AlphaArk 就绪；?advice=alphaark-off 演示 AlphaArk 不可用
   onShopAdvice: (cb) => {
     const q = new URLSearchParams(location.search).get('advice')
     if (q === null) return () => {}
-    const t = setTimeout(() => cb(q === 'off'
-      ? { stateRevision: 1, modelId: 'garrison-sp3', status: 'unavailable', missingInputs: ['hand', 'targetCovenant'], action: null, preference: null }
-      : { stateRevision: 1, modelId: 'garrison-sp3', status: 'ready', missingInputs: ['hand'], action: { kind: 'buy', shopSlot: 1, targetId: catalog.operators[3].charId }, preference: { topShare: 0.62, logitGap: 1.4, legalCount: 6 } }), 300)
+    const op = catalog.operators[3]
+    const label = `买第 2 格 ${op.name}`
+    const t = setTimeout(() => {
+      if (q === 'off') {
+        cb({
+          stateRevision: 1,
+          modelId: 'garrison-sp3',
+          status: 'unavailable',
+          missingInputs: ['hand', 'targetCovenant'],
+          action: null,
+          preference: null,
+          value: null,
+          candidates: null,
+        })
+      } else if (q === 'alphaark-off') {
+        cb({
+          stateRevision: 1,
+          modelId: 'alphaark_alldiy',
+          status: 'unavailable',
+          missingInputs: ['alphaArkUnavailable'],
+          action: null,
+          preference: null,
+          value: null,
+          candidates: null,
+        })
+      } else {
+        const isAlphaArk = q === 'alphaark'
+        cb({
+          stateRevision: 1,
+          modelId: isAlphaArk ? 'alphaark_alldiy' : 'garrison-sp3',
+          status: 'ready',
+          missingInputs: isAlphaArk ? [] : ['hand'],
+          action: { kind: 'buy', shopSlot: 1, targetId: op.charId, label },
+          preference: { topShare: 0.62, logitGap: 1.4, legalCount: 6 },
+          value: isAlphaArk ? 0.74 : null,
+          candidates: [
+            { kind: 'buy', label, share: 0.62 },
+            { kind: 'refresh', label: '刷新商店', share: 0.24 },
+            { kind: 'end', label: '结束回合', share: 0.14 },
+          ],
+        })
+      }
+    }, 300)
     return () => clearTimeout(t)
   },
   getShopAdviceEngines: () => wait([

@@ -5,7 +5,11 @@
 
   // 商店建议（设置「商店建议」打开才有）：支持 garrison-sp3（单人规程）与 AlphaArk（全模式）。
   const a = $derived(app.settings.shopAdvice ? app.shopAdvice : null)
-  const name = (charId: string | null) => (charId ? app.catalog.operators.find((o) => o.charId === charId)?.name : undefined)
+  const name = (targetId: string | null) =>
+    targetId
+      ? (app.catalog.operators.find((o) => o.charId === targetId)?.name ??
+        app.catalog.equipment.find((e) => e.itemId === targetId || e.itemAliases?.includes(targetId))?.name)
+      : undefined
 
   const ENGINE_BADGES: Record<string, string> = {
     alphaark_alldiy: 'AlphaArk · 全自选',
@@ -53,24 +57,23 @@
   const label = $derived.by(() => {
     if (!act) return ''
     if (act.label) return act.label
+    const targetName = name(act.targetId) ?? act.targetId
     if (act.kind === 'refresh') return '刷新商店'
     if (act.kind === 'upgrade') return '升级调度中心'
     if (act.kind === 'freeze') return '冻结商店'
-    if (act.kind === 'sell') return `卖出${act.targetId ? ' ' + act.targetId : '干员'}`
-    if (act.kind === 'field') return `上场${act.targetId ? ' ' + act.targetId : '干员'}`
-    if (act.kind === 'bench') return `下场${act.targetId ? ' ' + act.targetId : '干员'}`
-    if (act.kind === 'equip') return `装备道具${act.targetId ? ' ' + act.targetId : ''}`
-    if (act.kind === 'link') return `建立连携${act.targetId ? ' ' + act.targetId : ''}`
+    if (act.kind === 'sell') return `卖出${targetName ? ' ' + targetName : '干员'}`
+    if (act.kind === 'field') return `上场${targetName ? ' ' + targetName : '干员'}`
+    if (act.kind === 'bench') return `下场${targetName ? ' ' + targetName : '干员'}`
+    if (act.kind === 'equip') return `装备道具${targetName ? ' ' + targetName : ''}`
+    if (act.kind === 'link') return `建立连携${targetName ? ' ' + targetName : ''}`
     if (act.kind === 'offer') {
-      const n = name(act.targetId) ?? act.targetId
       return act.shopSlot !== null
-        ? `免费选第 ${act.shopSlot + 1} 格${n ? ' ' + n : ''}`
-        : `免费选择${n ? ' ' + n : '奖励'}`
+        ? `免费选第 ${act.shopSlot + 1} 格${targetName ? ' ' + targetName : ''}`
+        : `免费选择${targetName ? ' ' + targetName : '奖励'}`
     }
     if (act.kind === 'end') return '结束回合'
     if (act.kind === 'buy') {
-      const n = name(act.targetId)
-      return `买第 ${(act.shopSlot ?? 0) + 1} 格${n ? ' ' + n : ''}`
+      return `买第 ${(act.shopSlot ?? 0) + 1} 格${targetName ? ' ' + targetName : ''}`
     }
     return act.kind
   })

@@ -16,6 +16,13 @@ export const placeable = (b: BoardView | null, c: FieldCell) => {
   return t === null || 'GHT'.includes(t)
 }
 
+const isOlderTimestamp = (incoming: string, current: string) => {
+  const a = Date.parse(incoming)
+  const b = Date.parse(current)
+  if (!Number.isNaN(a) && !Number.isNaN(b)) return a < b
+  return incoming < current
+}
+
 // 旧宿主没有 board / placement（任务 169 之前）时当作没有，不挡住界面启动
 const [field0, board0, plan0] = await Promise.all([api.field(), api.board().catch(() => null), api.placement().catch(() => null)])
 
@@ -40,13 +47,21 @@ class FieldStore {
 
   constructor() {
     api.onField((f) => {
-      this.state = f
+      const next = f as FieldState | null
+      if (!next) {
+        this.state = null
+        this.moves = {}
+        return
+      }
+      if (this.state && isOlderTimestamp(next.updatedAt, this.state.updatedAt)) return
+      this.state = next
       // 推演里挪过的人，识别结果里已经不在原格的（被拖走、卖掉）就不再跟踪
-      const keys = new Set(f.units.map(cellKey))
+      const keys = new Set(next.units.map(cellKey))
       this.moves = Object.fromEntries(Object.entries(this.moves).filter(([k]) => keys.has(k)))
     })
     api.onBoard((b) => (this.board = b))
     api.onPlacement((p) => {
+      if (p && this.plan && isOlderTimestamp(p.computedAt, this.plan.computedAt)) return
       this.plan = p
       this.planPending = false
     })

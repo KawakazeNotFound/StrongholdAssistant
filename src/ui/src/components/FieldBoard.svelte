@@ -133,11 +133,13 @@
       return target ? { unit: x.unit, at: target } : x
     })
   })
-  const atCell = (c: FieldCell) => {
+  const cellEntries = (c: FieldCell) => {
     const matches = displayLayout.filter((x) => sameCell(x.at, c))
-    if (matches.length <= 1) return matches[0]
-    return matches.find((x) => isPlanMoved(x.unit, x.at)) ?? matches[0]
+    if (matches.length <= 1) return { primary: matches[0], extras: [] as typeof displayLayout }
+    const primary = matches.find((x) => isPlanMoved(x.unit, x.at)) ?? matches[0]
+    return { primary, extras: matches.filter((x) => x !== primary) }
   }
+  const unitName = (u: FieldUnit) => u.operator ?? '不知道是谁'
   // 召唤物（任务 291，如鸟笼）：不是干员，画成淡色的圆，写名字第一个字；推演拖人时那格照样当有东西
   const summonAt = (c: FieldCell) => st?.summons?.find((s) => sameCell(s, c))
   // 推荐：每条 move 按 from 认人；人现在（含推演）不在推荐格上的，在推荐格上画虚影
@@ -321,7 +323,8 @@
 {/snippet}
 
 {#snippet slotBody(c: FieldCell)}
-  {@const x = atCell(c)}
+  {@const { primary: x, extras } = cellEntries(c)}
+  {@const stackNames = x && extras.length ? [x, ...extras].map((e) => unitName(e.unit)).join('、') : ''}
   {@const s = !x ? summonAt(c) : undefined}
   {@const g = !s ? ghostAt(c) : undefined}
   {#if s}
@@ -334,13 +337,14 @@
       class:moved={!sameCell(x.at, x.unit) && !isPreviewing}
       class:plan-preview={isPreviewing && isPlanMoved(x.unit, x.at)}
       class:plan-src={!isPreviewing && isPlanSrc(x.unit)}
+      class:has-stack={extras.length > 0}
       class:sel={sel === cellKey(x.unit)}
       class:dragging={drag?.moved && drag.unit === x.unit}
       onpointerdown={(e) => down(e, x.unit)}
       onpointermove={moveP}
       onpointerup={up}
       onpointercancel={() => (drag = null)}
-      title="{x.unit.operator ?? '不知道是谁'} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
+      title="{unitName(x.unit)} · {ROMAN[x.unit.tier]} 阶 · {statusLine(x.unit)}{extras.length ? ` · 同格冲突（+${extras.length}）：${stackNames}` : ''}{g ? ` · 推荐改放：${g.operator}${g.facing ? `（朝${FACE[g.facing]}）` : ''}` : ''}。点一下改是谁，拖动可以推演站位"
     >
       {@render unitFace(x.unit)}
       {#if x.at.zone === 'board' && facingOf(x.unit, x.at)}<i class="dir {facingOf(x.unit, x.at)}"></i>{/if}
@@ -349,6 +353,9 @@
           <img src={asset.operator(g.operator)} alt="" draggable="false" />
           {#if g.facing}<i class="dir {g.facing}"></i>{/if}
         </span>
+      {/if}
+      {#if extras.length}
+        <em class="stack-badge" title="同格叠子（共 {extras.length + 1} 名）：{stackNames}">+{extras.length}</em>
       {/if}
     </button>
   {:else if c.zone === 'bench' || placeable(b, c)}
@@ -1172,20 +1179,51 @@
   }
   .swap-plan {
     position: absolute;
-    right: -2px;
-    bottom: -2px;
-    z-index: 4;
-    width: 56%;
-    height: 56%;
-    border: 2px solid var(--mint);
+    right: -3px;
+    bottom: -3px;
+    z-index: 2;
+    width: 42%;
+    height: 42%;
+    border: 1.5px solid var(--mint);
     background: var(--bg-0);
-    box-shadow: 0 0 6px color-mix(in srgb, var(--mint) 65%, transparent);
+    box-shadow: 0 0 5px color-mix(in srgb, var(--mint) 65%, transparent);
     pointer-events: none;
+  }
+  .swap-plan .dir {
+    border-width: max(3px, calc(var(--cell) * 0.085));
   }
   .swap-plan img {
     width: 100%;
     height: 100%;
     object-fit: cover;
+  }
+  .stack-badge {
+    position: absolute;
+    top: -3px;
+    right: -3px;
+    z-index: 6;
+    display: grid;
+    place-items: center;
+    min-width: max(14px, calc(var(--cell) * 0.4));
+    height: max(13px, calc(var(--cell) * 0.34));
+    padding: 0 3px;
+    border-radius: 999px;
+    font-style: normal;
+    font-family: var(--font-term);
+    font-size: max(8px, calc(var(--cell) * 0.24));
+    font-weight: 700;
+    line-height: 1;
+    color: var(--fg-0);
+    background: var(--red);
+    box-shadow:
+      0 0 0 1px var(--bg-0),
+      0 1px 4px rgb(var(--shade-rgb) / 0.75);
+  }
+  .unit.has-stack .face:not(.unknown) .q {
+    top: auto;
+    bottom: 0;
+    right: auto;
+    left: -1px;
   }
   .sbx.preview-note {
     color: var(--mint);
