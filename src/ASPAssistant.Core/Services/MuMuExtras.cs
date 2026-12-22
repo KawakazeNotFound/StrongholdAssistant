@@ -150,6 +150,53 @@ public static class MuMuExtras
     private delegate int GetDisplay(int handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string package, int clone);
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     private delegate void Disconnect(int handle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int CaptureDisplay(int handle, int displayId, int bufferSize, out int width, out int height, IntPtr pixels);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FingerTouchDown(int handle, int displayId, int fingerId, int x, int y);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate int FingerTouchUp(int handle, int displayId, int fingerId);
+
+    private static readonly int[] MinInputVersion = [6, 3, 2, 0];
+
+    /// <summary>参考 MAA MumuExtras::check_input_version：低于 6.3.2.0 的 MuMu 外部渲染器触控行为异常。</summary>
+    public static bool IsInputVersionSupported(string? versionText)
+    {
+        if (string.IsNullOrWhiteSpace(versionText)) return false;
+        var parts = versionText.Trim().Split('.');
+        for (int i = 0; i < MinInputVersion.Length; i++)
+        {
+            int value = 0;
+            if (i < parts.Length && !int.TryParse(parts[i], out value)) return false;
+            if (value != MinInputVersion[i]) return value > MinInputVersion[i];
+        }
+        return true;
+    }
+
+    public static bool CheckInputVersion(MuMuExtrasSettings settings, Func<string, bool>? exists = null,
+        Func<string, string>? readVersion = null)
+    {
+        exists ??= File.Exists;
+        string? manager = new[]
+        {
+            System.IO.Path.Combine(settings.Path, "nx_main", "MuMuManager.exe"),
+            System.IO.Path.Combine(settings.Path, "shell", "MuMuManager.exe"),
+            System.IO.Path.Combine(settings.Path, "MuMuManager.exe")
+        }.FirstOrDefault(exists);
+        if (manager is null) return false;
+        try
+        {
+            string output = readVersion is not null
+                ? readVersion(manager)
+                : System.Text.Encoding.UTF8.GetString(EmulatorDisplay.RunAdb(
+                    new EmulatorDevice("MuMu", manager, "", "{}", "mumu"), ["version"]).Output);
+            if (string.IsNullOrWhiteSpace(output)) return false;
+            var node = JsonNode.Parse(output) as JsonObject;
+            var version = node?["version"]?.GetValue<string>();
+            return IsInputVersionSupported(version);
+        }
+        catch { return false; }
+    }
 
     public static int QueryDisplay(MuMuExtrasSettings settings, string package)
     {
@@ -165,5 +212,116 @@ public static class MuMuExtras
             finally { disconnect(handle); }
         }
         finally { NativeLibrary.Free(library); }
+    }
+
+    /// <summary>参考 MAA MumuExtras 直连触控会话：亚毫秒级 IPC 注入，不抢鼠标、支持后台与多屏。</summary>
+    public sealed class TouchSession : IDisposable
+    {
+        private IntPtr _library;
+        private int _handle;
+        private readonly int _displayId;
+        private readonly Disconnect _disconnect;
+        private readonly FingerTouchDown _touchDown;
+        private readonly FingerTouchUp _touchUp;
+        private bool _disposed;
+
+        public int Width { get; }
+        public int Height { get; }
+        public int DisplayId => _displayId;
+
+        private TouchSession(IntPtr library, int handle, int displayId, int width, int height,
+            Disconnect disconnect, FingerTouchDown touchDown, FingerTouchUp touchUp)
+        {
+            _library = library;
+            _handle = handle;
+            _displayId = displayId;
+            Width = width;
+            Height = height;
+            _disconnect = disconnect;
+            _touchDown = touchDown;
+            _touchUp = touchUp;
+        }
+
+        public static TouchSession? TryOpen(MuMuExtrasSettings settings, string package, int expectedWidth, int expectedHeight)
+        {
+            if (!CheckInputVersion(settings)) return null;
+            IntPtr library = IntPtr.Zero;
+            int handle = 0;
+            Disconnect? disconnect = null;
+            try
+            {
+                library = NativeLibrary.Load(settings.Library);
+                if (!NativeLibrary.TryGetExport(library, "nemu_connect", out var pConnect)
+                    || !NativeLibrary.TryGetExport(library, "nemu_disconnect", out var pDisconnect)
+                    || !NativeLibrary.TryGetExport(library, "nemu_capture_display", out var pCapture)
+                    || !NativeLibrary.TryGetExport(library, "nemu_input_event_finger_touch_down", out var pDown)
+                    || !NativeLibrary.TryGetExport(library, "nemu_input_event_finger_touch_up", out var pUp))
+                {
+                    NativeLibrary.Free(library);
+                    return null;
+                }
+                var connect = Marshal.GetDelegateForFunctionPointer<Connect>(pConnect);
+                disconnect = Marshal.GetDelegateForFunctionPointer<Disconnect>(pDisconnect);
+                var capture = Marshal.GetDelegateForFunctionPointer<CaptureDisplay>(pCapture);
+                var touchDown = Marshal.GetDelegateForFunctionPointer<FingerTouchDown>(pDown);
+                var touchUp = Marshal.GetDelegateForFunctionPointer<FingerTouchUp>(pUp);
+
+                handle = connect(settings.Path, settings.Index);
+                if (handle <= 0) { NativeLibrary.Free(library); return null; }
+
+                int displayId = 0;
+                if (NativeLibrary.TryGetExport(library, "nemu_get_display_id", out var pGetDisplay))
+                {
+                    var getDisplay = Marshal.GetDelegateForFunctionPointer<GetDisplay>(pGetDisplay);
+                    displayId = getDisplay(handle, package, 0);
+                    if (displayId < 0) displayId = getDisplay(handle, "default", 0);
+                    if (displayId < 0) displayId = 0;
+                }
+
+                // 与 MAA MumuController.cpp 一致：核对 display 原生分辨率与截图坐标系，不一致则宁可降级不乱点。
+                int ret = capture(handle, displayId, 0, out int width, out int height, IntPtr.Zero);
+                if (ret != 0 || width != expectedWidth || height != expectedHeight)
+                {
+                    AppLogger.Warn("MuMuTouch", $"display resolution mismatch: nemu={width}x{height} ret={ret} expected={expectedWidth}x{expectedHeight}");
+                    disconnect(handle);
+                    NativeLibrary.Free(library);
+                    return null;
+                }
+
+                return new TouchSession(library, handle, displayId, width, height, disconnect, touchDown, touchUp);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("MuMuTouch", $"open failed: {ex.Message}");
+                if (handle > 0 && disconnect is not null) try { disconnect(handle); } catch { }
+                if (library != IntPtr.Zero) try { NativeLibrary.Free(library); } catch { }
+                return null;
+            }
+        }
+
+        // contact 从 0 开始，MuMu SDK finger_id 从 1 开始；MuMu 无独立 move，重复 touch_down 即可。
+        public bool TouchDown(int contact, int x, int y) =>
+            !_disposed && _touchDown(_handle, _displayId, contact + 1, x, y) == 0;
+
+        public bool TouchMove(int contact, int x, int y) => TouchDown(contact, x, y);
+
+        public bool TouchUp(int contact) =>
+            !_disposed && _touchUp(_handle, _displayId, contact + 1) == 0;
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_handle > 0)
+            {
+                try { _disconnect(_handle); } catch { }
+                _handle = 0;
+            }
+            if (_library != IntPtr.Zero)
+            {
+                try { NativeLibrary.Free(_library); } catch { }
+                _library = IntPtr.Zero;
+            }
+        }
     }
 }

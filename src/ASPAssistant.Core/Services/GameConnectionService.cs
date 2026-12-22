@@ -18,6 +18,11 @@ public sealed class GameConnectionService : IDisposable
     private readonly EmulatorCapture _capture = new();
     private (string Serial, int Display)? _loggedCapture;
     private MaaAdbController? _controller;
+    private MaaAdbController? _inputController;
+    private MuMuExtras.TouchSession? _mumuTouch;
+    private (string Serial, int Display, int Width, int Height)? _inputSessionKey;
+    private bool _mumuTouchDisabled;
+    private bool _maaInputDisabled;
     private bool _extrasDisabled;
     private bool _usingExtras;
     private EmulatorDevice? _device;
@@ -29,12 +34,116 @@ public sealed class GameConnectionService : IDisposable
     private GameConnectionState _state = new();
     public GameConnectionState State => Volatile.Read(ref _state);
     public EmulatorDevice? ConnectedDevice => Volatile.Read(ref _device);
-    public Control.AdbGameInput CreateControlInput(EmulatorDevice device, GameConnectionState state) =>
-        new(device.Serial, device.DisplayId!.Value, state.Width, state.Height, arguments =>
+    public string? ControlInputBackend { get; private set; }
+
+    private void DisposeInputBackendsLocked()
+    {
+        _mumuTouch?.Dispose();
+        _mumuTouch = null;
+        _inputController?.Dispose();
+        _inputController = null;
+        _inputSessionKey = null;
+        _mumuTouchDisabled = false;
+        _maaInputDisabled = false;
+        ControlInputBackend = null;
+    }
+
+    private void InvalidateInputBackends()
+    {
+        lock (_gate) DisposeInputBackendsLocked();
+    }
+
+    public Control.IGameInput CreateControlInput(EmulatorDevice device, GameConnectionState state)
+    {
+        lock (_gate)
         {
-            var result = EmulatorDisplay.RunAdb(device, arguments);
-            if (result.ExitCode != 0) throw new Control.ControlLostException("模拟器输入失败：" + result.Error);
-        });
+            int display = device.DisplayId ?? 0;
+            var key = (device.Serial, display, state.Width, state.Height);
+            if (_inputSessionKey != key)
+            {
+                DisposeInputBackendsLocked();
+                _inputSessionKey = key;
+            }
+            bool safe = CrashGuard.AdbSafe || !MuMuFallback.IsLoopback(device.Serial);
+
+            // 1. 优先 MuMu external_renderer_ipc 直连触控（参考 MAA MumuController，亚毫秒级、支持多屏）。
+            if (!safe && !_mumuTouchDisabled && device.Kind == "mumu" && device.GamePackage is not null)
+            {
+                if (_mumuTouch is null)
+                {
+                    var settings = MuMuExtras.Resolve(device);
+                    if (settings is not null)
+                        _mumuTouch = MuMuExtras.TouchSession.TryOpen(settings, device.GamePackage, state.Width, state.Height);
+                    if (_mumuTouch is null)
+                        _mumuTouchDisabled = true;
+                }
+                if (_mumuTouch is not null)
+                {
+                    if (ControlInputBackend != "MuMuExtras")
+                    {
+                        ControlInputBackend = "MuMuExtras";
+                        AppLogger.Info("Control", $"emulator input backend=MuMuExtras serial={device.Serial} display={_mumuTouch.DisplayId} size={state.Width}x{state.Height}");
+                    }
+                    return new Control.MuMuTouchGameInput(_mumuTouch, state.Width, state.Height, InvalidateInputBackends);
+                }
+            }
+
+            // 2. 次选常驻 MaaAdbController（MaaTouch / Minitouch，参考 MAA，避免每次 move 启动 adb.exe）。
+            if (!safe && !_maaInputDisabled && display == 0)
+            {
+                if (_inputController is null)
+                {
+                    try
+                    {
+                        var ctrl = new MaaAdbController(
+                            device.AdbPath,
+                            device.Serial,
+                            AdbScreencapMethods.Encode,
+                            AdbInputMethods.Maatouch | AdbInputMethods.MinitouchAndAdbKey | AdbInputMethods.AdbShell,
+                            config: device.Config,
+                            agentPath: Path.Combine(AppContext.BaseDirectory, "MaaAgentBinary"),
+                            link: LinkOption.None);
+                        ctrl.SetOption_ScreenshotUseRawSize(true);
+                        if (ctrl.LinkStart().Wait() == MaaJobStatus.Succeeded)
+                        {
+                            _inputController = ctrl;
+                        }
+                        else
+                        {
+                            ctrl.Dispose();
+                            _maaInputDisabled = true;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        AppLogger.Warn("Control", $"MaaTouch/Minitouch init failed, falling back to AdbShell: {ex.Message}");
+                        _maaInputDisabled = true;
+                    }
+                }
+                if (_inputController is not null)
+                {
+                    if (ControlInputBackend != "MaaTouch")
+                    {
+                        ControlInputBackend = "MaaTouch";
+                        AppLogger.Info("Control", $"emulator input backend=MaaTouch serial={device.Serial} size={state.Width}x{state.Height}");
+                    }
+                    return new Control.MaaControllerGameInput(_inputController, state.Width, state.Height, InvalidateInputBackends);
+                }
+            }
+
+            // 3. 兜底 ADB shell input（兼容桥接/非主屏等特殊场景）。
+            if (ControlInputBackend != "AdbShell")
+            {
+                ControlInputBackend = "AdbShell";
+                AppLogger.Info("Control", $"emulator input backend=AdbShell serial={device.Serial} display={display}");
+            }
+            return new Control.AdbGameInput(device.Serial, display, state.Width, state.Height, arguments =>
+            {
+                var result = EmulatorDisplay.RunAdb(device, arguments);
+                if (result.ExitCode != 0) throw new Control.ControlLostException("模拟器输入失败：" + result.Error);
+            });
+        }
+    }
     public bool IsAdb => State.Source is "mumu" or "ldplayer";
     public event Action<GameConnectionState>? Changed;
 
@@ -51,6 +160,7 @@ public sealed class GameConnectionService : IDisposable
             WindowCapture.Dispose();
             _controller?.Dispose();
             _controller = null;
+            DisposeInputBackendsLocked();
             _extrasDisabled = false;
             _usingExtras = false;
             _device = null;
@@ -115,6 +225,7 @@ public sealed class GameConnectionService : IDisposable
                 WindowCapture.Dispose();
                 _controller?.Dispose();
                 _controller = null;
+                DisposeInputBackendsLocked();
                 _extrasDisabled = false;
                 _usingExtras = false;
                 _device = selected.Device;
@@ -275,6 +386,7 @@ public sealed class GameConnectionService : IDisposable
             {
                 _controller?.Dispose();
                 _controller = null;
+                DisposeInputBackendsLocked();
                 _retryAfter = DateTime.UtcNow.AddSeconds(5);
                 SetState(State with { Problem = _adbAddress.Length > 0
                     ? GameSourceSelection.ManualAdbProblem(_adbAddress)
@@ -372,6 +484,7 @@ public sealed class GameConnectionService : IDisposable
             WindowCapture.Dispose();
             _controller?.Dispose();
             _controller = null;
+            DisposeInputBackendsLocked();
             _extrasDisabled = false;
             _usingExtras = false;
         }
