@@ -17,3 +17,5 @@ src/ui/dev/samples/
 collect/
 __pycache__/
 data/models/alphaark*/
+data/models/solo20_*.onnx
+data/models/solo20_*.npz
