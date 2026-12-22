@@ -13,8 +13,9 @@ internal sealed class AlphaArkRoundMemory
 {
     private readonly object _lock = new();
     private int? _round;
+    private string? _mapId;
     private FieldUnit[]? _prevUnits;
-    private readonly HashSet<string> _seenMoveEvents = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _seenEvents = new(StringComparer.Ordinal);
     private readonly List<AlphaArkUnitMoveRecord> _fielded = [];
     private readonly List<AlphaArkUnitMoveRecord> _benched = [];
 
@@ -33,8 +34,9 @@ internal sealed class AlphaArkRoundMemory
         lock (_lock)
         {
             _round = null;
+            _mapId = null;
             _prevUnits = null;
-            _seenMoveEvents.Clear();
+            _seenEvents.Clear();
             _fielded.Clear();
             _benched.Clear();
         }
@@ -47,44 +49,67 @@ internal sealed class AlphaArkRoundMemory
 
         lock (_lock)
         {
-            bool currIncompleteBoard = HasUnknownBoardUnit(field.Units);
-            if (_round != round)
+            bool currUnknownBoard = HasUnknownUnitInZone(field.Units, "board");
+            bool currUnknownBench = HasUnknownUnitInZone(field.Units, "bench");
+            bool currIncomplete = currUnknownBoard || currUnknownBench;
+            bool mapChanged = !string.IsNullOrEmpty(field.MapId)
+                && !string.IsNullOrEmpty(_mapId)
+                && !string.Equals(_mapId, field.MapId, StringComparison.Ordinal);
+
+            if (_round != round || mapChanged)
             {
                 _round = round;
+                _mapId = string.IsNullOrEmpty(field.MapId) ? null : field.MapId;
                 _fielded.Clear();
                 _benched.Clear();
-                _seenMoveEvents.Clear();
+                _seenEvents.Clear();
                 foreach (var ev in field.Log)
                 {
-                    if (BuildMoveEventKey(ev) is { } key)
-                        _seenMoveEvents.Add(key);
+                    if (BuildEventKey(ev) is { } key)
+                        _seenEvents.Add(key);
                 }
-                _prevUnits = currIncompleteBoard ? null : field.Units;
+                _prevUnits = currIncomplete ? null : field.Units;
                 return;
             }
+
+            if (string.IsNullOrEmpty(_mapId) && !string.IsNullOrEmpty(field.MapId))
+                _mapId = field.MapId;
 
             if (suppressMaskRecording)
             {
                 // Advance dedupe cursor and snapshot baseline without polluting fielded/benched masks during final rearrangement.
                 for (int i = field.Log.Length - 1; i >= 0; i--)
                 {
-                    if (BuildMoveEventKey(field.Log[i]) is { } eventKey)
-                        _seenMoveEvents.Add(eventKey);
+                    if (BuildEventKey(field.Log[i]) is { } eventKey)
+                        _seenEvents.Add(eventKey);
                 }
-                if (!currIncompleteBoard)
+                if (!currIncomplete)
                     _prevUnits = field.Units;
                 return;
             }
 
             var loggedFielded = new Dictionary<string, int>(StringComparer.Ordinal);
             var loggedBenched = new Dictionary<string, int>(StringComparer.Ordinal);
+            var sellOrGainOps = new HashSet<string>(StringComparer.Ordinal);
 
-            // Process move log entries chronologically (FieldTracker stores Log newest-first).
+            // Process log entries chronologically (FieldTracker stores Log newest-first).
             for (int i = field.Log.Length - 1; i >= 0; i--)
             {
                 var ev = field.Log[i];
-                if (BuildMoveEventKey(ev) is not { } eventKey || !_seenMoveEvents.Add(eventKey))
+                if (BuildEventKey(ev) is not { } eventKey || !_seenEvents.Add(eventKey))
                     continue;
+                if (ev.Kind is "sell" or "gain")
+                {
+                    if (ev.Operator is string op)
+                        sellOrGainOps.Add(op);
+                    else if (ev.Kind == "gain" && ev.To is { } gainTo
+                        && FindRecognizedOperatorAt(field.Units, gainTo) is string gainedOp)
+                        sellOrGainOps.Add(gainedOp);
+                    else if (ev.Kind == "sell" && ev.From is { } sellFrom
+                        && FindRecognizedOperatorAt(_prevUnits, sellFrom) is string soldOp)
+                        sellOrGainOps.Add(soldOp);
+                    continue;
+                }
                 if (ev.Operator is not string opName || ev.From is not { } from || ev.To is not { } to)
                     continue;
 
@@ -113,14 +138,21 @@ internal sealed class AlphaArkRoundMemory
                 }
             }
 
-            // Snapshot diff fallback when both baseline and current board are complete.
-            if (!currIncompleteBoard && _prevUnits is { } prevUnits && !HasUnknownBoardUnit(prevUnits))
+            // Snapshot diff fallback only when both baseline and current board/bench are complete.
+            bool prevIncomplete = _prevUnits is { } prev
+                && (HasUnknownUnitInZone(prev, "board") || HasUnknownUnitInZone(prev, "bench"));
+            if (!currIncomplete && _prevUnits is { } prevUnits && !prevIncomplete)
             {
-                ApplySnapshotDiffLocked(prevUnits, field.Units, loggedFielded, loggedBenched);
-                PruneToCurrentZoneCountsLocked(field.Units);
+                ApplySnapshotDiffLocked(prevUnits, field.Units, loggedFielded, loggedBenched, sellOrGainOps);
             }
 
-            if (!currIncompleteBoard)
+            // Never prune a zone's mask while that zone still has unrecognized units.
+            if (!currUnknownBoard)
+                PruneListToZone(_fielded, field.Units, "board");
+            if (!currUnknownBench)
+                PruneListToZone(_benched, field.Units, "bench");
+
+            if (!currIncomplete)
                 _prevUnits = field.Units;
         }
     }
@@ -129,14 +161,13 @@ internal sealed class AlphaArkRoundMemory
         FieldUnit[] prevUnits,
         FieldUnit[] currUnits,
         Dictionary<string, int> loggedFielded,
-        Dictionary<string, int> loggedBenched)
+        Dictionary<string, int> loggedBenched,
+        HashSet<string> sellOrGainOps)
     {
         var prevBoard = CountByIdentity(prevUnits, "board");
         var currBoard = CountByIdentity(currUnits, "board");
         var prevBench = CountByIdentity(prevUnits, "bench");
         var currBench = CountByIdentity(currUnits, "bench");
-        int prevBoardTotal = prevUnits.Count(u => u.Zone == "board");
-        int currBoardTotal = currUnits.Count(u => u.Zone == "board");
 
         var prevNormalByName = CountNormalByName(prevUnits);
         var currNormalByName = CountNormalByName(currUnits);
@@ -164,19 +195,30 @@ internal sealed class AlphaArkRoundMemory
                 {
                     remaining--;
                 }
-                if (remaining > 0 && (benchDelta < 0 || currBoardTotal > prevBoardTotal))
+                if (remaining > 0 && benchDelta < 0)
                 {
                     var newCells = FindNewlyOccupiedCells(prevUnits, currUnits, "board", name, elite);
-                    for (int i = 0; i < remaining; i++)
+                    int manualAdded = 0;
+                    var autoCells = new List<FieldCell>(newCells.Count);
+                    foreach (var cell in newCells)
                     {
-                        FieldCell? cell = i < newCells.Count ? newCells[i] : null;
+                        // Skip board additions coming from manual SetOperator corrections so users are never locked out.
+                        if (IsManualUnitAt(currUnits, cell, name, elite))
+                            manualAdded++;
+                        else
+                            autoCells.Add(cell);
+                    }
+                    int movedToBoard = Math.Min(remaining - manualAdded, -benchDelta);
+                    for (int i = 0; i < movedToBoard; i++)
+                    {
+                        FieldCell? cell = i < autoCells.Count ? autoCells[i] : null;
                         RemoveMatching(_benched, name, elite, preferredCell: null);
                         _fielded.Add(new(name, elite, cell));
                     }
                 }
             }
 
-            if (benchDelta > 0 && boardDelta < 0)
+            if (benchDelta > 0 && boardDelta < 0 && !sellOrGainOps.Contains(name))
             {
                 int movedToBench = Math.Min(benchDelta, -boardDelta) - loggedBenched.GetValueOrDefault(key);
                 if (movedToBench > 0)
@@ -191,12 +233,6 @@ internal sealed class AlphaArkRoundMemory
                 }
             }
         }
-    }
-
-    private void PruneToCurrentZoneCountsLocked(FieldUnit[] currUnits)
-    {
-        PruneListToZone(_fielded, currUnits, "board");
-        PruneListToZone(_benched, currUnits, "bench");
     }
 
     private static void PruneListToZone(List<AlphaArkUnitMoveRecord> list, FieldUnit[] currUnits, string zone)
@@ -239,16 +275,28 @@ internal sealed class AlphaArkRoundMemory
     private static bool IsRecognized(FieldUnit u) =>
         u.Operator is not null && u.Status is "sure" or "auto";
 
-    private static bool HasUnknownBoardUnit(FieldUnit[] units) =>
-        units.Any(u => u.Zone == "board" && !IsRecognized(u));
+    private static bool HasUnknownUnitInZone(FieldUnit[] units, string zone) =>
+        units.Any(u => u.Zone == zone && !IsRecognized(u));
 
-    private static string? BuildMoveEventKey(FieldEvent ev) =>
-        ev.Kind == "move" && ev.Operator is not null && ev.From is { } f && ev.To is { } t
-            ? $"{ev.At}|{ev.Operator}|{f.Zone}:{f.Col}:{f.Row}->{t.Zone}:{t.Col}:{t.Row}"
-            : null;
+    private static string? BuildEventKey(FieldEvent ev) => ev.Kind switch
+    {
+        "move" when ev.Operator is not null && ev.From is { } f && ev.To is { } t =>
+            $"{ev.At}|{ev.Operator}|{f.Zone}:{f.Col}:{f.Row}->{t.Zone}:{t.Col}:{t.Row}",
+        "sell" when ev.Operator is not null || ev.From is not null =>
+            $"{ev.At}|sell|{ev.Operator}|{ev.From?.Zone}:{ev.From?.Col}:{ev.From?.Row}",
+        "gain" when ev.Operator is not null || ev.To is not null =>
+            $"{ev.At}|gain|{ev.Operator}|{ev.To?.Zone}:{ev.To?.Col}:{ev.To?.Row}",
+        _ => null
+    };
 
     private static FieldUnit? FindUnitAt(FieldUnit[]? units, FieldCell cell, string opName) =>
         units?.FirstOrDefault(u => u.Cell == cell && string.Equals(u.Operator, opName, StringComparison.Ordinal));
+
+    private static string? FindRecognizedOperatorAt(FieldUnit[]? units, FieldCell cell) =>
+        units?.FirstOrDefault(u => u.Cell == cell && IsRecognized(u))?.Operator;
+
+    private static bool IsManualUnitAt(FieldUnit[] units, FieldCell cell, string name, bool? elite) =>
+        units.Any(u => u.Cell == cell && u.Source == "manual" && string.Equals(u.Operator, name, StringComparison.Ordinal) && u.Elite == elite);
 
     private static string IdentityKey(string name, bool? elite) =>
         $"{name}|{(elite is bool b ? (b ? "1" : "0") : "?")}";
@@ -309,8 +357,10 @@ internal sealed class AlphaArkRoundMemory
         }
         int byExact = list.FindIndex(r => string.Equals(r.Name, name, StringComparison.Ordinal) && r.Elite == elite);
         if (byExact >= 0) { list.RemoveAt(byExact); return; }
-        int byName = list.FindIndex(r => string.Equals(r.Name, name, StringComparison.Ordinal));
-        if (byName >= 0) list.RemoveAt(byName);
+        int byCompatible = elite.HasValue
+            ? list.FindIndex(r => string.Equals(r.Name, name, StringComparison.Ordinal) && r.Elite is null)
+            : list.FindIndex(r => string.Equals(r.Name, name, StringComparison.Ordinal));
+        if (byCompatible >= 0) list.RemoveAt(byCompatible);
     }
 
     private static void RelocateCell(List<AlphaArkUnitMoveRecord> list, string name, FieldCell from, FieldCell to)

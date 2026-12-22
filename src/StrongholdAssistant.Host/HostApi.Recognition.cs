@@ -187,7 +187,9 @@ public sealed partial class HostApi
         var previous = newMatch ? new HashSet<string>() : Match.BannedOperators.ToHashSet();
         if (newMatch)
         {
-            lock (_fieldGate) ResetShopHistory();
+            ShopAdvice? clearedAdvice;
+            lock (_fieldGate) clearedAdvice = ResetShopHistoryLocked();
+            NotifyShopAdviceCleared(clearedAdvice);
             lock (_historyGate) CompleteHistory();
             _avatarBans.Clear();
             _manualBans.Clear();

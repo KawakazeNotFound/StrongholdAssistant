@@ -245,17 +245,21 @@ public sealed partial class HostApi
                         nowFrozen = _fieldSurfaceGeneration != startSurfaceGeneration || _lastDetailVisible;
                         latestRemainingDeploy = _matchRest?.Economy.RemainingDeploy;
                     }
-                    if (nowFrozen) return;
+                    if (nowFrozen)
+                    {
+                        _alphaArkFieldThrottle.InvalidateScan();
+                        return;
+                    }
                     if (_alphaArkFieldThrottle.IsDeployChanged(latestRemainingDeploy))
                     {
                         _alphaArkFieldThrottle.InvalidateScan();
                         return;
                     }
-                    Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
                     _ = scanAdvice ? UpdateShopAdviceAsync() : UpdateCollapsedAlphaArkPlacementAsync();
                 }
                 catch (Exception ex)
                 {
+                    _alphaArkFieldThrottle.InvalidateScan();
                     ASPAssistant.Core.AppLogger.Warn("Field", $"AlphaArk background field scan failed: {ex.Message}");
                 }
                 finally
@@ -351,8 +355,11 @@ public sealed partial class HostApi
                     _collectionComparisons = Settings.Collect ? [] : null;
                     using (FieldRecognitionTiming.Measure("tracker"))
                         if (_fieldTracker.Observe(observation, Settings.FieldAuto || AdviceMode || force || requested, force || requested)) changed = _fieldTracker.State;
-                    bool suppressMask = IsAlphaArkFinalLockActiveLocked(_fieldTracker.State?.Round, economy, promoBanner);
-                    _alphaArkRoundMemory.Observe(_fieldTracker.State, suppressMaskRecording: suppressMask);
+                    if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                    {
+                        bool suppressMask = IsAlphaArkFinalLockActiveLocked(_fieldTracker.State?.Round, economy, promoBanner);
+                        _alphaArkRoundMemory.Observe(_fieldTracker.State, suppressMaskRecording: suppressMask);
+                    }
                     if (observation.MainScreen && observation.IsRest && _fieldTracker.State is { } current && current.Round == observation.Round)
                     {
                         _nextField?.TrySetResult(current);
@@ -411,7 +418,8 @@ public sealed partial class HostApi
             if (changed) _alphaArkFinalLock = null;
             CollectAnswer("answer", cell, before, name, _fieldTracker.State);
             state = _fieldTracker.State!;
-            _alphaArkRoundMemory.Observe(state);
+            if (AlphaArkRuntime.IsAlphaArkEngine(Settings.ShopAdviceEngine))
+                _alphaArkRoundMemory.Observe(state);
         }
         if (changed)
         {
@@ -430,12 +438,13 @@ public sealed partial class HostApi
         InvalidateCollectionFrame();
         _fieldRestRound = null;
         _alphaArkFieldThrottle.Reset();
-        _alphaArkRoundMemory.Reset();
         Volatile.Write(ref _alphaArkDeploySyncInFlight, 0);
         Volatile.Write(ref _lastObservedShopStateSig, null);
         Interlocked.Increment(ref _shopStateVersion);
         ResetPlacement();
         bool hadState;
+        ShopAdvice? clearedAdvice;
+        bool clearAdapt;
         lock (_fieldGate)
         {
             _fieldGeneration++;
@@ -448,16 +457,19 @@ public sealed partial class HostApi
             _matchRest = null;
             _coveredHud = null;
             _matchHp = null;
-            ResetShopHistory();
+            clearedAdvice = ResetShopHistoryLocked();
             _lastRound = null;
             _battleRound = null;
             _turnShop.Reset();
             _decision = null;
             _turnId = null;
-            SetPhase("unknown");
+            (clearAdapt, var phaseCleared) = SetPhaseLocked("unknown");
+            clearedAdvice = phaseCleared ?? clearedAdvice;
             hadState = _fieldTracker.State is not null;
             _fieldTracker.Reset();
         }
+        NotifyShopAdviceCleared(clearedAdvice);
+        if (clearAdapt) ClearAdaptAdvice();
         HideFieldOverlay();
         RecomputeTracking();
         // 接口事件不允许 null，用空状态通知清除；field() 仍返回未识别的 null。
