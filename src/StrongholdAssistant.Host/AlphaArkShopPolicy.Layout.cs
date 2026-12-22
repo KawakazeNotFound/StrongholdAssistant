@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ASPAssistant.Core;
@@ -183,8 +184,22 @@ internal sealed partial class AlphaArkShopPolicy
         int maxSteps = DefaultMaxFoldedSteps,
         AlphaArkLayoutCache? layoutCache = null,
         string variant = "",
-        Func<bool>? isStale = null)
+        Func<bool>? isStale = null) =>
+        FoldPlacementPlanWithStop(initialTop, built, callEngine, maxSteps, layoutCache, variant, isStale,
+            budget: null, out _);
+
+    internal static (FoldedPlacementResult Result, JsonElement? StopAction) FoldPlacementPlanWithStop(
+        JsonElement initialTop,
+        AlphaArkRankBuildResult built,
+        Func<JsonObject, JsonElement> callEngine,
+        int maxSteps,
+        AlphaArkLayoutCache? layoutCache,
+        string variant,
+        Func<bool>? isStale,
+        Stopwatch? budget,
+        out bool engineFaulted)
     {
+        engineFaulted = false;
         int initialUid = GetActionUid(initialTop);
         string currentKind = GetActionKind(initialTop);
         if (currentKind is not ("field" or "bench") || built.Request is null)
@@ -241,9 +256,17 @@ internal sealed partial class AlphaArkShopPolicy
 
             if (isStale?.Invoke() == true)
                 return (new(null, null, 0, "stale"), null);
+            if (engineFaulted || IsBudgetExceeded(budget))
+                break;
             JsonElement nextRank;
             try { nextRank = callEngine(simReq); }
-            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
+            catch (Exception ex) when (ex is IOException or TimeoutException)
+            {
+                engineFaulted = true;
+                AppLogger.Error("AlphaArk", $"Rollout rank failed at step {step + 1}: {ex.Message}");
+                break;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
             {
                 AppLogger.Error("AlphaArk", $"Rollout rank failed at step {step + 1}: {ex.Message}");
                 break;
@@ -270,19 +293,22 @@ internal sealed partial class AlphaArkShopPolicy
 
         if (stopKind == "end")
         {
-            if (built.Map.Length > 0 && simBoard.Count > 0)
+            if (built.Map.Length > 0 && simBoard.Count > 0 && !engineFaulted && !IsBudgetExceeded(budget))
             {
-                if (ResolveLayoutMoves(simReq, built, callEngine, variant, fieldUid: null, layoutCache) is { Length: > 0 } boardMoves)
+                if (ResolveLayoutMoves(simReq, built, callEngine, variant, fieldUid: null, layoutCache,
+                        isStale, budget, out bool layoutFaulted) is { Length: > 0 } boardMoves)
                     moves.AddRange(boardMoves);
+                engineFaulted |= layoutFaulted;
             }
             AddBenchMoves(simBench, built, moves);
         }
         else if (totalSteps == 1 && fieldedNames.Count == 1)
         {
             // Mid-shop single field: use alphaark_cpu field_uid mode so staying board units are not reshuffled.
-            if (built.Map.Length > 0 && initialUid >= 0)
+            if (built.Map.Length > 0 && initialUid >= 0 && !engineFaulted && !IsBudgetExceeded(budget))
             {
-                if (ResolveLayoutMoves(built.Request!, built, callEngine, variant, fieldUid: initialUid, layoutCache) is { Length: > 0 } fieldMoves)
+                if (ResolveLayoutMoves(built.Request!, built, callEngine, variant, fieldUid: initialUid, layoutCache,
+                        isStale, budget, out bool layoutFaulted) is { Length: > 0 } fieldMoves)
                 {
                     if (built.UidToCell.TryGetValue(initialUid, out var initCell)
                         && fieldMoves.FirstOrDefault(m => m.From == initCell) is { } singleMove)
@@ -290,6 +316,7 @@ internal sealed partial class AlphaArkShopPolicy
                     else
                         moves.Add(fieldMoves[0]);
                 }
+                engineFaulted |= layoutFaulted;
             }
         }
         else if (totalSteps == 1 && benchedNames.Count == 1)
@@ -327,17 +354,24 @@ internal sealed partial class AlphaArkShopPolicy
             }
 
             var occupied = CollectOccupiedBoardCells(preFieldBoard);
+            int midshopLayoutCalls = 0;
             foreach (int fUid in fieldedOrder)
             {
+                if (isStale?.Invoke() == true)
+                    return (new(null, null, 0, "stale"), null);
+                if (engineFaulted || IsBudgetExceeded(budget))
+                    break;
                 if (!built.UidToCell.TryGetValue(fUid, out var origCell) || origCell.Zone != "bench")
                     continue;
                 if (!built.UidToOperatorName.TryGetValue(fUid, out var opName))
                     continue;
 
                 PlacementMove? chosenMove = null;
-                if (built.Map.Length > 0)
+                if (built.Map.Length > 0 && midshopLayoutCalls < MaxMidshopFieldLayouts)
                 {
-                    if (ResolveLayoutMoves(preFieldReq, built, callEngine, variant, fieldUid: fUid, layoutCache) is { Length: > 0 } singleMoves)
+                    midshopLayoutCalls++;
+                    if (ResolveLayoutMoves(preFieldReq, built, callEngine, variant, fieldUid: fUid, layoutCache,
+                            isStale, budget, out bool layoutFaulted) is { Length: > 0 } singleMoves)
                     {
                         var candidate = singleMoves.FirstOrDefault(m => m.From == origCell);
                         if (candidate is not null && candidate.To.Zone == "board"
@@ -346,6 +380,15 @@ internal sealed partial class AlphaArkShopPolicy
                             chosenMove = candidate;
                         }
                     }
+                    if (layoutFaulted)
+                    {
+                        engineFaulted = true;
+                        break;
+                    }
+                    if (isStale?.Invoke() == true)
+                        return (new(null, null, 0, "stale"), null);
+                    if (IsBudgetExceeded(budget))
+                        break;
                 }
 
                 if (chosenMove is null && FindFirstFreeBoardCell(occupied) is { } fc)
@@ -514,13 +557,31 @@ internal sealed partial class AlphaArkShopPolicy
         Func<JsonObject, JsonElement> callEngine,
         string variant,
         int? fieldUid,
-        AlphaArkLayoutCache? layoutCache)
+        AlphaArkLayoutCache? layoutCache) =>
+        ResolveLayoutMoves(sourceRequest, built, callEngine, variant, fieldUid, layoutCache,
+            isStale: null, budget: null, out _);
+
+    internal static PlacementMove[]? ResolveLayoutMoves(
+        JsonObject sourceRequest,
+        AlphaArkRankBuildResult built,
+        Func<JsonObject, JsonElement> callEngine,
+        string variant,
+        int? fieldUid,
+        AlphaArkLayoutCache? layoutCache,
+        Func<bool>? isStale,
+        Stopwatch? budget,
+        out bool engineFaulted)
     {
+        engineFaulted = false;
+        if (isStale?.Invoke() == true || IsBudgetExceeded(budget))
+            return null;
+
         try
         {
             int round = sourceRequest["round"] is JsonValue rv && rv.TryGetValue<int>(out int r) ? r : 0;
             string map = sourceRequest["map"]?.GetValue<string>() ?? "";
             string boss = sourceRequest["boss"]?.GetValue<string>() ?? "";
+            string band = sourceRequest["band"]?.GetValue<string>() ?? "";
 
             var targetUnits = new List<TargetUnitInfo>();
             void AppendTargetUnits(JsonArray? array, int? onlyUid)
@@ -560,7 +621,7 @@ internal sealed partial class AlphaArkShopPolicy
                     .Order(StringComparer.Ordinal));
             }
             string teamKey = string.Join(";", targetUnits.Select(u => u.Key).Order(StringComparer.Ordinal));
-            string cacheKey = $"{variant}|{round}|{map}|{boss}|{teamKey}|{layersKey}|{bansKey}";
+            string cacheKey = $"{variant}|{round}|{map}|{boss}|{band}|{teamKey}|{layersKey}|{bansKey}";
 
             if (layoutCache is not null && !fieldUid.HasValue && layoutCache.TryGet(cacheKey, round, out var cachedSlots))
             {
@@ -568,6 +629,9 @@ internal sealed partial class AlphaArkShopPolicy
                 if (matched is { Length: > 0 })
                     return matched;
             }
+
+            if (isStale?.Invoke() == true || IsBudgetExceeded(budget))
+                return null;
 
             var layoutReq = BuildLayoutRequest(sourceRequest, round, fieldUid, targetUnits);
             var layoutResult = callEngine(layoutReq);
@@ -594,7 +658,12 @@ internal sealed partial class AlphaArkShopPolicy
 
             return MatchUnitsToCachedLayout(targetUnits, computedSlots) ?? ParseLayoutPlan(layoutResult, built);
         }
-        catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
+        catch (Exception ex) when (ex is IOException or TimeoutException)
+        {
+            engineFaulted = true;
+            AppLogger.Error("AlphaArk", $"Layout enrichment failed: {ex.Message}");
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException)
         {
             AppLogger.Error("AlphaArk", $"Layout enrichment failed: {ex.Message}");
         }

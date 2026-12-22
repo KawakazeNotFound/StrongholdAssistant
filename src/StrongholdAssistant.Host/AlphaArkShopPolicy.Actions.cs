@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using ASPAssistant.Core.Placement;
 
@@ -54,6 +55,10 @@ internal sealed partial class AlphaArkShopPolicy
             ? iEl.GetInt32()
             : -1;
 
+    private static (int ItemUid, int TargetUid) GetActionEquipUids(JsonElement item) =>
+        (item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1,
+         item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1);
+
     internal static (string Kind, int? PhysicalSlot, string? TargetName, string Label) DescribeAction(
         JsonElement item,
         IReadOnlyDictionary<int, int> alphaIdxToPhysicalSlot,
@@ -102,8 +107,7 @@ internal sealed partial class AlphaArkShopPolicy
                 return ("end", null, null, "结束回合");
             case "equip":
             {
-                int itemUid = item.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1;
-                int targetUid = item.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1;
+                var (itemUid, targetUid) = GetActionEquipUids(item);
                 string? itemName = uidToBagName.GetValueOrDefault(itemUid);
                 string? opName = uidToOperatorName.GetValueOrDefault(targetUid);
                 string label = (itemName, opName) switch
@@ -139,8 +143,25 @@ internal sealed partial class AlphaArkShopPolicy
         AlphaArkProcess process,
         bool enrichLayout,
         AlphaArkLayoutCache? layoutCache = null,
-        string variant = "")
+        string variant = "") =>
+        MapAction(item, built, operatorNameToCharId, process, enrichLayout, layoutCache, variant,
+            isStale: null, budget: null, out _, out _);
+
+    internal static (ShopAction Action, PlacementMove[]? Moves) MapAction(
+        JsonElement item,
+        AlphaArkRankBuildResult built,
+        IReadOnlyDictionary<string, string>? operatorNameToCharId,
+        AlphaArkProcess process,
+        bool enrichLayout,
+        AlphaArkLayoutCache? layoutCache,
+        string variant,
+        Func<bool>? isStale,
+        Stopwatch? budget,
+        out bool engineFaulted,
+        out bool fullLayoutAttempted)
     {
+        engineFaulted = false;
+        fullLayoutAttempted = false;
         var (kind, physicalSlot, targetName, label) = DescribeAction(
             item,
             built.AlphaIdxToPhysicalSlot,
@@ -164,7 +185,8 @@ internal sealed partial class AlphaArkShopPolicy
                 PlacementMove[]? moves = null;
                 if (enrichLayout && built.Map.Length > 0 && uid >= 0)
                 {
-                    var layoutMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant, uid, layoutCache);
+                    var layoutMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant, uid, layoutCache,
+                        isStale, budget, out engineFaulted);
                     if (layoutMoves is { Length: > 0 })
                     {
                         var target = layoutMoves.FirstOrDefault(m => built.UidToCell.TryGetValue(uid, out var fc) && m.From == fc) ?? layoutMoves[0];
@@ -191,7 +213,9 @@ internal sealed partial class AlphaArkShopPolicy
                 PlacementMove[]? moves = null;
                 if (enrichLayout && built.Map.Length > 0 && built.BoardCount > 0)
                 {
-                    var layoutMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant, fieldUid: null, layoutCache);
+                    fullLayoutAttempted = true;
+                    var layoutMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant,
+                        fieldUid: null, layoutCache, isStale, budget, out engineFaulted);
                     if (layoutMoves is { Length: > 0 })
                         moves = layoutMoves;
                 }

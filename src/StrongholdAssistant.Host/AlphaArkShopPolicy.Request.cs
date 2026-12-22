@@ -254,6 +254,7 @@ internal sealed partial class AlphaArkShopPolicy
                 }
                 if (!catalog.Operators.Contains(opName))
                 {
+                    unknownBoardCount++;
                     NoteMissing("unsupportedOperator");
                     continue;
                 }
@@ -448,7 +449,7 @@ internal sealed partial class AlphaArkShopPolicy
         {
             foreach (var b in bagSlots)
             {
-                if (b.Slot.Value is not int slot || slot is < 0 or > 4)
+                if (b.Slot.Value is not int slot || slot is < 0 or >= BagSlots)
                     continue;
                 string? itemName = b.Item.Value?.Name.Value;
                 if (b.Occluded.Value == true || string.IsNullOrEmpty(itemName) || !catalog.Items.Contains(itemName))
@@ -457,7 +458,7 @@ internal sealed partial class AlphaArkShopPolicy
                         unknownBag.Add(slot);
                     continue;
                 }
-                int bagUid = 300 + slot;
+                int bagUid = BagUidBase + slot;
                 var bagObj = new JsonObject
                 {
                     ["uid"] = bagUid,
@@ -492,7 +493,6 @@ internal sealed partial class AlphaArkShopPolicy
             ["refreshes"] = context.Refreshes,
             ["fielded"] = MatchMoveRecordsToUids(context.RoundFielded, boardUnits),
             ["benched"] = MatchMoveRecordsToUids(context.RoundBenched, benchUnits),
-            ["linked"] = new JsonArray(),
             ["links"] = new JsonArray(),
             ["promo"] = promoWidth.HasValue,
             ["seed"] = RoundSeedMultiplier * round + context.Actions
@@ -583,10 +583,7 @@ internal sealed partial class AlphaArkShopPolicy
         {
             var card = page.Cards[i];
             if (card is null || string.IsNullOrEmpty(card.Id))
-            {
-                cardsArr.Add(null);
-                continue;
-            }
+                return (null, 0, seat.MissingInputs, "noReadableCards");
 
             if (page.Family == "bounty" && metadata.BountiesById.TryGetValue(card.Id, out var bm))
             {
@@ -628,7 +625,7 @@ internal sealed partial class AlphaArkShopPolicy
             }
             else
             {
-                cardsArr.Add(null);
+                return (null, 0, seat.MissingInputs, "noReadableCards");
             }
         }
 

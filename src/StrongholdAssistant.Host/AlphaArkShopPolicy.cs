@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using ASPAssistant.Core;
 using ASPAssistant.Core.Models;
@@ -13,6 +14,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
     private const int MaxBoardCol = BoardCols - 1;
     private const int MaxBoardRow = BoardRows - 1;
     private const int BenchSlots = 10;
+    private const int BagSlots = 5;
     private const int ShopSlots = 6;
     private const int MinRound = 1;
     private const int MaxRound = 15;
@@ -22,9 +24,15 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
     private const int MaxCardChoices = 6;
     private const int BoardUidBase = 200;
     private const int BenchUidBase = 100;
+    private const int BagUidBase = 300;
     private const int DefaultMaxFoldedSteps = 12;
+    private const int MaxPredictBudgetMs = 2500;
+    private const int MaxMidshopFieldLayouts = 2;
     private const int RoundSeedMultiplier = 1009;
     private const int DisplayColOffset = 3;
+
+    private static bool IsBudgetExceeded(Stopwatch? budget) =>
+        budget is not null && budget.ElapsedMilliseconds >= MaxPredictBudgetMs;
 
     private readonly object _gate = new();
     private readonly AlphaArkLayoutCache _layoutCache = new();
@@ -110,7 +118,9 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         if (process is null || catalog is null || metadata is null)
             return new(revision, variant, "unavailable", [errorReason!], null, null);
 
-        bool finishedSpending = state.Money.Value == 0 && (context.FreeRefreshCount ?? 0) == 0;
+        bool freeRefreshKnownZero = context.FreeRefreshCount == 0
+            || (context.FreeRefreshCount is null && state.RefreshCost.Value is > 0);
+        bool finishedSpending = state.Money.Value == 0 && freeRefreshKnownZero;
         if (finishedSpending)
         {
             var built = BuildSeatRequest("rank", explicitRound: null, requireEconomy: true, includeShop: false,
@@ -139,7 +149,11 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             var layoutBuilt = BuildSeatRequest("layout", explicitRound: null, requireEconomy: false, includeShop: false,
                 state, context, catalog, metadata, covenantIdToName);
             if (layoutBuilt.Request is not null && layoutBuilt.Map.Length > 0 && layoutBuilt.BoardCount > 0)
-                layoutMoves = ResolveLayoutMoves(layoutBuilt.Request, layoutBuilt, req => process.Call(req), variant, fieldUid: null, _layoutCache);
+            {
+                var budget = Stopwatch.StartNew();
+                layoutMoves = ResolveLayoutMoves(layoutBuilt.Request, layoutBuilt, req => process.Call(req), variant,
+                    fieldUid: null, _layoutCache, isStale, budget, out _);
+            }
         }
 
         return new(revision, variant, "unavailable", ["shopClosed"], null, null, Moves: layoutMoves);
@@ -156,6 +170,7 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         AlphaArkLayoutCache layoutCache,
         Func<bool>? isStale = null)
     {
+        var budget = Stopwatch.StartNew();
         JsonElement rankResult;
         try { rankResult = process.Call(built.Request!); }
         catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
@@ -184,9 +199,12 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
         PlacementMove[]? topMoves = null;
         ShopAdviceStep[]? planSteps = null;
         string? placementPhase = null;
+        bool engineFaulted = false;
+        bool fullLayoutAttempted = false;
         if (topKind is "field" or "bench")
         {
-            var (folded, stopAction) = FoldPlacementPlanWithStop(ranked[0], built, req => process.Call(req), layoutCache: layoutCache, variant: variant, isStale: isStale);
+            var (folded, stopAction) = FoldPlacementPlanWithStop(ranked[0], built, req => process.Call(req),
+                DefaultMaxFoldedSteps, layoutCache, variant, isStale, budget, out engineFaulted);
             if (folded.StopKind == "stale")
                 return new(revision, variant, "unavailable", ["stale"], null, null);
             placementPhase = folded.StopKind == "end" ? "final" : "midshop";
@@ -198,13 +216,16 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             }
             else
             {
-                (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true, layoutCache: layoutCache, variant: variant);
+                (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true,
+                    layoutCache, variant, isStale, budget, out bool mapFaulted, out fullLayoutAttempted);
+                engineFaulted |= mapFaulted;
             }
             planSteps = BuildStopPlanSteps(stopAction, folded.StopKind, built);
         }
         else
         {
-            (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true, layoutCache: layoutCache, variant: variant);
+            (topAction, topMoves) = MapAction(ranked[0], built, operatorNameToCharId, process, enrichLayout: true,
+                layoutCache, variant, isStale, budget, out engineFaulted, out fullLayoutAttempted);
             if (topKind == "end")
             {
                 placementPhase = "final";
@@ -214,14 +235,16 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             else if (topKind is "buy" or "offer")
             {
                 var (intent, intentDetail, buyPlanSteps) = EnrichBuyIntentAndPlan(
-                    ranked[0], topKind, built, req => process.Call(req), isStale: isStale);
+                    ranked[0], topKind, built, req => process.Call(req), isStale, MaxBuyLookaheadSteps, budget, out bool buyFaulted);
+                engineFaulted |= buyFaulted;
                 if (intent is not null || intentDetail is not null)
                     topAction = topAction with { Intent = intent, IntentDetail = intentDetail };
                 planSteps = buyPlanSteps;
             }
             else if (topKind == "sell")
             {
-                planSteps = EnrichSellPlan(ranked[0], built, metadata, req => process.Call(req), isStale: isStale);
+                planSteps = EnrichSellPlan(ranked[0], built, metadata, req => process.Call(req), isStale, MaxBuyLookaheadSteps, budget, out bool sellFaulted);
+                engineFaulted |= sellFaulted;
             }
         }
 
@@ -229,8 +252,12 @@ internal sealed partial class AlphaArkShopPolicy : IDisposable
             return new(revision, variant, "unavailable", ["stale"], null, null);
 
         // Always compute AlphaArk's board layout when at least one unit is on board so placement hints never vanish while buying/refreshing.
-        if (topMoves is null && built.Map.Length > 0 && built.BoardCount > 0)
-            topMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant, fieldUid: null, layoutCache);
+        if (topMoves is null && !fullLayoutAttempted && !engineFaulted && !IsBudgetExceeded(budget)
+            && built.Map.Length > 0 && built.BoardCount > 0)
+        {
+            topMoves = ResolveLayoutMoves(built.Request!, built, req => process.Call(req), variant,
+                fieldUid: null, layoutCache, isStale, budget, out _);
+        }
         var candidates = ranked.Take(3)
             .Select(el =>
             {

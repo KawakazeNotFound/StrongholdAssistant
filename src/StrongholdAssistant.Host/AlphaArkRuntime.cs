@@ -258,8 +258,9 @@ internal static class AlphaArkRuntime
     internal static readonly AlphaArkEngineDescriptor[] Descriptors =
     [
         new("alphaark_alldiy", "AlphaArk 全自选联机绝境版", "alldiy", new Dictionary<string, string>()),
-        // Note: the current bloodwolf alphaark_cpu.exe binary strips all parent SH_*/ECON_* env vars in main()
-        // (alphaark_cpu.rs:688-693), so passing SH_LAYERS_CAP999/ECON_NO_LINK here has no effect.
+        // Verified against the bloodwolf alphaark_cpu.exe binary: SH_LAYERS_CAP999=1 is active,
+        // ECON_NO_LINK / ECON_EQUIP_REPLACE are not active, and band column 13 embedding is all zeros.
+        // The binary also strips parent SH_*/ECON_* env vars in main(), so passing them via EnvVars has no effect.
         new("alphaark_bloodwolf", "AlphaArk 血狼P2超叠版", "bloodwolf", new Dictionary<string, string>()),
         new("alphaark", "AlphaArk 原版", null, new Dictionary<string, string>())
     ];

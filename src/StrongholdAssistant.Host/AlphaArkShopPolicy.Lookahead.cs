@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using ASPAssistant.Core;
@@ -6,8 +7,8 @@ namespace StrongholdAssistant.Host;
 
 internal sealed partial class AlphaArkShopPolicy
 {
-    private const int BagSlots = 5;
     private const int MaxBuyLookaheadSteps = 3;
+    private const int MaxOperatorEquipSlots = 2;
     private const int SimBoughtOperatorUidBase = 400;
     private const int SimBoughtBagUidBase = 450;
 
@@ -45,17 +46,221 @@ internal sealed partial class AlphaArkShopPolicy
         };
     }
 
+    private sealed class LookaheadState(
+        JsonObject simReq, JsonArray simBoard, JsonArray simBench, JsonArray simBag, JsonArray simShop,
+        JsonArray simFielded, JsonArray simBenched, HashSet<int> unknownBenchSet, HashSet<int> unknownBagSet,
+        HashSet<int> fieldedSet, HashSet<int> benchedSet, int? deployCap,
+        Dictionary<int, string> uidToName, Dictionary<int, string> bagUidToName,
+        Dictionary<int, string> shopIdxToName, Dictionary<int, string> shopIdxToKind)
+    {
+        public readonly JsonObject SimReq = simReq;
+        public readonly JsonArray SimBoard = simBoard, SimBench = simBench, SimBag = simBag, SimShop = simShop;
+        public readonly JsonArray SimFielded = simFielded, SimBenched = simBenched;
+        public readonly HashSet<int> UnknownBenchSet = unknownBenchSet, UnknownBagSet = unknownBagSet;
+        public readonly HashSet<int> FieldedSet = fieldedSet, BenchedSet = benchedSet;
+        public readonly int? DeployCap = deployCap;
+        public readonly Dictionary<int, string> UidToName = uidToName, BagUidToName = bagUidToName;
+        public readonly Dictionary<int, string> ShopIdxToName = shopIdxToName, ShopIdxToKind = shopIdxToKind;
+        public int NextOpUid = SimBoughtOperatorUidBase, NextBagUid = SimBoughtBagUidBase;
+
+        public static LookaheadState Create(AlphaArkRankBuildResult built)
+        {
+            var req = built.Request!.DeepClone().AsObject();
+            JsonArray EnsureArray(string key)
+            {
+                if (req[key] is JsonArray existing) return existing;
+                var created = new JsonArray();
+                req[key] = created;
+                return created;
+            }
+            var board = EnsureArray("board");
+            var bench = EnsureArray("bench");
+            var bag = EnsureArray("bag");
+            var shop = EnsureArray("shop");
+            var fielded = EnsureArray("fielded");
+            var benched = EnsureArray("benched");
+
+            var shopKinds = new Dictionary<int, string>();
+            foreach (var node in shop)
+            {
+                if (node is JsonObject obj
+                    && obj["idx"] is JsonValue iv && iv.TryGetValue<int>(out int idx)
+                    && obj["kind"]?.GetValue<string>() is string k)
+                    shopKinds[idx] = k;
+            }
+
+            int? cap = req["cap"] is JsonValue capVal && capVal.TryGetValue<int>(out int c) ? c : null;
+            return new(req, board, bench, bag, shop, fielded, benched,
+                ReadIntSet(req["unknown_bench"]), ReadIntSet(req["unknown_bag"]),
+                ReadIntSet(fielded), ReadIntSet(benched), cap,
+                new(built.UidToOperatorName), new(built.UidToBagName),
+                new(built.ShopIdxToCardName), shopKinds);
+        }
+    }
+
+    private sealed class BuyLookaheadTracker(
+        string cardKind, string cardName, int normalCountBeforeBuy,
+        bool merged, int trackedUid, string? trackedZone, int trackedBagUid)
+    {
+        public readonly string CardKind = cardKind, CardName = cardName;
+        public readonly int NormalCountBeforeBuy = normalCountBeforeBuy, TrackedBagUid = trackedBagUid;
+        public bool Merged = merged, Fielded, Sold;
+        public int TrackedUid = trackedUid;
+        public string? TrackedZone = trackedZone, LastBenchedName, ReplacedName, EquippedTargetName;
+    }
+
+    private static (List<ShopAdviceStep>? Steps, bool EngineFaulted) RunLookaheadLoop(
+        LookaheadState ctx,
+        AlphaArkRankBuildResult built,
+        Func<JsonObject, JsonElement> callEngine,
+        Func<bool>? isStale,
+        Stopwatch? budget,
+        int maxLookaheadSteps,
+        string logPrefix,
+        BuyLookaheadTracker? tracker)
+    {
+        bool engineFaulted = false;
+        var planSteps = new List<ShopAdviceStep>(maxLookaheadSteps);
+
+        for (int step = 0; step < maxLookaheadSteps; step++)
+        {
+            if (isStale?.Invoke() == true)
+                return (null, engineFaulted);
+            if (IsBudgetExceeded(budget))
+                break;
+
+            JsonElement nextRank;
+            try { nextRank = callEngine(ctx.SimReq); }
+            catch (Exception ex) when (ex is IOException or TimeoutException)
+            {
+                engineFaulted = true;
+                AppLogger.Error("AlphaArk", $"{logPrefix} rank failed at step {step + 1}: {ex.Message}");
+                break;
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                AppLogger.Error("AlphaArk", $"{logPrefix} rank failed at step {step + 1}: {ex.Message}");
+                break;
+            }
+
+            var nextRanked = SortRanked(nextRank);
+            if (nextRanked.Length == 0)
+                break;
+
+            var nextTop = nextRanked[0];
+            string nextRawKind = GetActionKind(nextTop);
+            var (stepKind, _, _, stepLabel) = DescribeAction(
+                nextTop,
+                built.AlphaIdxToPhysicalSlot,
+                ctx.ShopIdxToName,
+                ctx.UidToName,
+                ctx.BagUidToName);
+
+            if (nextRawKind == "field")
+            {
+                int uid = GetActionUid(nextTop);
+                if (!TryApplyFieldStep(ctx.SimReq, ctx.SimBoard, ctx.SimBench, ctx.SimFielded, ctx.FieldedSet, ctx.DeployCap, uid))
+                    break;
+                if (tracker is not null && uid == tracker.TrackedUid)
+                {
+                    tracker.Fielded = true;
+                    if (tracker.LastBenchedName is not null)
+                        tracker.ReplacedName = tracker.LastBenchedName;
+                }
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+            }
+            else if (nextRawKind == "bench")
+            {
+                int uid = GetActionUid(nextTop);
+                string? benchedName = ctx.UidToName.GetValueOrDefault(uid);
+                if (!TryApplyBenchStep(ctx.SimReq, ctx.SimBoard, ctx.SimBench, ctx.SimBenched, ctx.BenchedSet, ctx.UnknownBenchSet, uid))
+                    break;
+                if (tracker is not null)
+                    tracker.LastBenchedName = benchedName;
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+            }
+            else if (nextRawKind == "equip")
+            {
+                var (itemUid, targetUid) = GetActionEquipUids(nextTop);
+                var equipResult = TryApplyEquipStep(ctx.SimReq, ctx.SimBag, ctx.SimBoard, ctx.SimBench, itemUid, targetUid);
+                if (equipResult == EquipStepResult.SlotsFull)
+                    return (null, engineFaulted);
+                if (equipResult != EquipStepResult.Applied)
+                    break;
+                if (tracker is not null && itemUid == tracker.TrackedBagUid)
+                    tracker.EquippedTargetName = ctx.UidToName.GetValueOrDefault(targetUid);
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+            }
+            else if (nextRawKind == "buy")
+            {
+                int nextIdx = GetActionIdx(nextTop);
+                if (nextIdx < 0
+                    || !ctx.ShopIdxToKind.TryGetValue(nextIdx, out string? nextCardKind)
+                    || !ctx.ShopIdxToName.TryGetValue(nextIdx, out string? nextCardName))
+                    break;
+                var nextCardObj = FindShopCardByIdx(ctx.SimShop, nextIdx);
+                int? nextPrice = ResolveAuthoritativeCardPrice("buy", nextTop, nextCardObj);
+                if (nextPrice is not int resolvedNextPrice)
+                    break;
+                if (!TryApplyBuyEconomyAndShop(ctx, "buy", nextIdx, resolvedNextPrice))
+                    break;
+
+                var nextAcq = TryApplyCardAcquisition(ctx, nextCardKind, nextCardName);
+                if (nextAcq.DriftAborted)
+                    return (null, engineFaulted);
+                if (!nextAcq.Succeeded)
+                    break;
+                if (tracker is not null
+                    && tracker.CardKind == "operator" && nextCardKind == "operator"
+                    && nextAcq.Merged && string.Equals(nextCardName, tracker.CardName, StringComparison.Ordinal))
+                {
+                    tracker.Merged = true;
+                    tracker.TrackedUid = nextAcq.TrackedUid;
+                    tracker.TrackedZone = nextAcq.TrackedZone;
+                }
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+            }
+            else if (nextRawKind == "sell")
+            {
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+                if (tracker is not null && GetActionUid(nextTop) == tracker.TrackedUid)
+                    tracker.Sold = true;
+                break;
+            }
+            else
+            {
+                planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
+                break;
+            }
+        }
+
+        return (planSteps, engineFaulted);
+    }
+
     internal static (string? Intent, string? IntentDetail, ShopAdviceStep[]? PlanSteps) EnrichBuyIntentAndPlan(
         JsonElement topItem,
         string topKind,
         AlphaArkRankBuildResult built,
         Func<JsonObject, JsonElement> callEngine,
         Func<bool>? isStale = null,
-        int maxLookaheadSteps = MaxBuyLookaheadSteps)
+        int maxLookaheadSteps = MaxBuyLookaheadSteps) =>
+        EnrichBuyIntentAndPlan(topItem, topKind, built, callEngine, isStale, maxLookaheadSteps,
+            budget: null, out _);
+
+    internal static (string? Intent, string? IntentDetail, ShopAdviceStep[]? PlanSteps) EnrichBuyIntentAndPlan(
+        JsonElement topItem,
+        string topKind,
+        AlphaArkRankBuildResult built,
+        Func<JsonObject, JsonElement> callEngine,
+        Func<bool>? isStale,
+        int maxLookaheadSteps,
+        Stopwatch? budget,
+        out bool engineFaulted)
     {
+        engineFaulted = false;
         if (topKind is not ("buy" or "offer") || built.Request is null)
             return (null, null, null);
-        if (isStale?.Invoke() == true)
+        if (isStale?.Invoke() == true || IsBudgetExceeded(budget))
             return (null, null, null);
 
         int alphaIdx = GetActionIdx(topItem);
@@ -69,198 +274,47 @@ internal sealed partial class AlphaArkShopPolicy
         if (cardKind is not ("operator" or "equipment") || string.IsNullOrEmpty(cardName))
             return (null, null, null);
 
-        int? price = ResolveAuthoritativeCardPrice(topKind, topItem, sourceCard);
-        if (price is not int resolvedPrice)
+        if (ResolveAuthoritativeCardPrice(topKind, topItem, sourceCard) is not int resolvedPrice)
             return (null, null, null);
 
-        var simReq = built.Request.DeepClone().AsObject();
-        var simBoard = simReq["board"]?.AsArray() ?? new JsonArray();
-        var simBench = simReq["bench"]?.AsArray() ?? new JsonArray();
-        var simBag = simReq["bag"]?.AsArray() ?? new JsonArray();
-        var simShop = simReq["shop"]?.AsArray() ?? new JsonArray();
-        var simFielded = simReq["fielded"]?.AsArray() ?? new JsonArray();
-        var simBenched = simReq["benched"]?.AsArray() ?? new JsonArray();
-        simReq["board"] = simBoard;
-        simReq["bench"] = simBench;
-        simReq["bag"] = simBag;
-        simReq["shop"] = simShop;
-        simReq["fielded"] = simFielded;
-        simReq["benched"] = simBenched;
+        var ctx = LookaheadState.Create(built);
+        if (!TryApplyBuyEconomyAndShop(ctx, topKind, alphaIdx, resolvedPrice))
+            return (null, null, null);
 
-        var unknownBenchSet = ReadIntSet(simReq["unknown_bench"]);
-        var unknownBagSet = ReadIntSet(simReq["unknown_bag"]);
-        var fieldedSet = ReadIntSet(simFielded);
-        var benchedSet = ReadIntSet(simBenched);
-        int? deployCap = simReq["cap"] is JsonValue capVal && capVal.TryGetValue<int>(out int parsedCap)
-            ? parsedCap
-            : null;
-
-        var simUidToName = new Dictionary<int, string>(built.UidToOperatorName);
-        var simBagUidToName = new Dictionary<int, string>(built.UidToBagName);
-        var simShopIdxToName = new Dictionary<int, string>(built.ShopIdxToCardName);
-        var simShopIdxToKind = new Dictionary<int, string>();
-        var simShopIdxToPrice = new Dictionary<int, int>();
-        foreach (var node in simShop)
-        {
-            if (node is not JsonObject obj
-                || obj["idx"] is not JsonValue iv || !iv.TryGetValue<int>(out int idx))
-                continue;
-            if (obj["kind"]?.GetValue<string>() is string k)
-                simShopIdxToKind[idx] = k;
-            if (obj["price"] is JsonValue pv && pv.TryGetValue<int>(out int p) && p >= 0)
-                simShopIdxToPrice[idx] = p;
-        }
-
-        ApplyBuyEconomyAndShop(
-            simReq, simShop, simShopIdxToName, simShopIdxToKind, simShopIdxToPrice,
-            topKind, alphaIdx, resolvedPrice);
-
-        int nextOpUid = SimBoughtOperatorUidBase;
-        int nextBagUid = SimBoughtBagUidBase;
-
-        var acquired = TryApplyCardAcquisition(
-            cardKind, cardName,
-            simBoard, simBench, simBag,
-            simFielded, simBenched, fieldedSet, benchedSet,
-            unknownBenchSet, unknownBagSet,
-            simUidToName, simBagUidToName,
-            ref nextOpUid, ref nextBagUid);
+        var acquired = TryApplyCardAcquisition(ctx, cardKind, cardName);
         if (!acquired.Succeeded)
             return (null, null, null);
 
-        int normalCountBeforeBuy = acquired.NormalCountBeforeBuy;
-        bool merged = acquired.Merged;
-        int trackedUid = acquired.TrackedUid;
-        string? trackedZone = acquired.TrackedZone;
-        int trackedBagUid = acquired.TrackedBagUid;
+        var tracker = new BuyLookaheadTracker(
+            cardKind, cardName, acquired.NormalCountBeforeBuy,
+            acquired.Merged, acquired.TrackedUid, acquired.TrackedZone, acquired.TrackedBagUid);
 
-        bool fielded = false;
-        bool sold = false;
-        string? lastBenchedName = null;
-        string? replacedName = null;
-        string? equippedTargetName = null;
-        var planSteps = new List<ShopAdviceStep>(maxLookaheadSteps);
-
-        for (int step = 0; step < maxLookaheadSteps; step++)
-        {
-            if (isStale?.Invoke() == true)
-                return (null, null, null);
-
-            JsonElement nextRank;
-            try { nextRank = callEngine(simReq); }
-            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
-            {
-                AppLogger.Error("AlphaArk", $"Lookahead rank failed at step {step + 1}: {ex.Message}");
-                break;
-            }
-
-            var nextRanked = SortRanked(nextRank);
-            if (nextRanked.Length == 0)
-                break;
-
-            var nextTop = nextRanked[0];
-            string nextRawKind = GetActionKind(nextTop);
-            var (stepKind, _, _, stepLabel) = DescribeAction(
-                nextTop,
-                built.AlphaIdxToPhysicalSlot,
-                simShopIdxToName,
-                simUidToName,
-                simBagUidToName);
-            planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
-
-            if (nextRawKind == "field")
-            {
-                int uid = GetActionUid(nextTop);
-                if (uid == trackedUid)
-                {
-                    fielded = true;
-                    if (lastBenchedName is not null)
-                        replacedName = lastBenchedName;
-                }
-                if (!TryApplyFieldStep(simReq, simBoard, simBench, simFielded, fieldedSet, deployCap, uid))
-                    break;
-            }
-            else if (nextRawKind == "bench")
-            {
-                int uid = GetActionUid(nextTop);
-                lastBenchedName = simUidToName.GetValueOrDefault(uid);
-                if (!TryApplyBenchStep(simReq, simBoard, simBench, simBenched, benchedSet, unknownBenchSet, uid))
-                    break;
-            }
-            else if (nextRawKind == "equip")
-            {
-                int itemUid = nextTop.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1;
-                int targetUid = nextTop.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1;
-                if (itemUid == trackedBagUid)
-                    equippedTargetName = simUidToName.GetValueOrDefault(targetUid);
-                if (!TryApplyEquipStep(simReq, simBag, simBoard, simBench, itemUid, targetUid))
-                    break;
-            }
-            else if (nextRawKind == "buy")
-            {
-                int nextIdx = GetActionIdx(nextTop);
-                if (nextIdx < 0
-                    || !simShopIdxToKind.TryGetValue(nextIdx, out string? nextCardKind)
-                    || !simShopIdxToName.TryGetValue(nextIdx, out string? nextCardName))
-                    break;
-                var nextCardObj = FindShopCardByIdx(simShop, nextIdx);
-                int? nextPrice = ResolveAuthoritativeCardPrice("buy", nextTop, nextCardObj);
-                if (nextPrice is not int resolvedNextPrice)
-                    break;
-
-                ApplyBuyEconomyAndShop(
-                    simReq, simShop, simShopIdxToName, simShopIdxToKind, simShopIdxToPrice,
-                    "buy", nextIdx, resolvedNextPrice);
-
-                var nextAcq = TryApplyCardAcquisition(
-                    nextCardKind, nextCardName,
-                    simBoard, simBench, simBag,
-                    simFielded, simBenched, fieldedSet, benchedSet,
-                    unknownBenchSet, unknownBagSet,
-                    simUidToName, simBagUidToName,
-                    ref nextOpUid, ref nextBagUid);
-                if (!nextAcq.Succeeded)
-                    break;
-                if (cardKind == "operator" && nextCardKind == "operator"
-                    && nextAcq.Merged && string.Equals(nextCardName, cardName, StringComparison.Ordinal))
-                {
-                    merged = true;
-                    trackedUid = nextAcq.TrackedUid;
-                    trackedZone = nextAcq.TrackedZone;
-                }
-            }
-            else if (nextRawKind == "sell")
-            {
-                if (GetActionUid(nextTop) == trackedUid)
-                    sold = true;
-                break;
-            }
-            else
-            {
-                break;
-            }
-        }
+        var (planSteps, faulted) = RunLookaheadLoop(
+            ctx, built, callEngine, isStale, budget, maxLookaheadSteps, "Lookahead", tracker);
+        engineFaulted = faulted;
+        if (planSteps is null)
+            return (null, null, null);
 
         string intent;
         string intentDetail;
         if (cardKind == "operator")
         {
-            if (merged && fielded)
+            if (tracker.Merged && tracker.Fielded)
             {
                 intent = "mergeField";
-                intentDetail = replacedName is not null ? $"合精锐并上场 · 换下 {replacedName}" : "合精锐并上场";
+                intentDetail = tracker.ReplacedName is not null ? $"合精锐并上场 · 换下 {tracker.ReplacedName}" : "合精锐并上场";
             }
-            else if (merged)
+            else if (tracker.Merged)
             {
                 intent = "merge";
-                intentDetail = trackedZone == "board" ? "场上合精锐" : "合精锐";
+                intentDetail = tracker.TrackedZone == "board" ? "场上合精锐" : "合精锐";
             }
-            else if (fielded)
+            else if (tracker.Fielded)
             {
                 intent = "field";
-                intentDetail = replacedName is not null ? $"买后上场 · 换下 {replacedName}" : "买后上场";
+                intentDetail = tracker.ReplacedName is not null ? $"买后上场 · 换下 {tracker.ReplacedName}" : "买后上场";
             }
-            else if (sold)
+            else if (tracker.Sold)
             {
                 intent = "sell";
                 intentDetail = "买后卖出";
@@ -268,21 +322,18 @@ internal sealed partial class AlphaArkShopPolicy
             else
             {
                 intent = "hold";
-                intentDetail = normalCountBeforeBuy == 1 ? "存备战区 · 凑对子" : "存备战区";
+                intentDetail = tracker.NormalCountBeforeBuy == 1 ? "存备战区 · 凑对子" : "存备战区";
             }
+        }
+        else if (tracker.EquippedTargetName is not null)
+        {
+            intent = "equip";
+            intentDetail = $"买后装给 {tracker.EquippedTargetName}";
         }
         else
         {
-            if (equippedTargetName is not null)
-            {
-                intent = "equip";
-                intentDetail = $"买后装给 {equippedTargetName}";
-            }
-            else
-            {
-                intent = "hold";
-                intentDetail = "存装备栏";
-            }
+            intent = "hold";
+            intentDetail = "存装备栏";
         }
 
         return (intent, intentDetail, planSteps.Count > 0 ? planSteps.ToArray() : null);
@@ -294,165 +345,73 @@ internal sealed partial class AlphaArkShopPolicy
         AlphaArkModelMetadata metadata,
         Func<JsonObject, JsonElement> callEngine,
         Func<bool>? isStale = null,
-        int maxLookaheadSteps = MaxBuyLookaheadSteps)
+        int maxLookaheadSteps = MaxBuyLookaheadSteps) =>
+        EnrichSellPlan(topItem, built, metadata, callEngine, isStale, maxLookaheadSteps,
+            budget: null, out _);
+
+    internal static ShopAdviceStep[]? EnrichSellPlan(
+        JsonElement topItem,
+        AlphaArkRankBuildResult built,
+        AlphaArkModelMetadata metadata,
+        Func<JsonObject, JsonElement> callEngine,
+        Func<bool>? isStale,
+        int maxLookaheadSteps,
+        Stopwatch? budget,
+        out bool engineFaulted)
     {
+        engineFaulted = false;
         if (GetActionKind(topItem) != "sell" || built.Request is null)
             return null;
-        if (isStale?.Invoke() == true)
+        if (isStale?.Invoke() == true || IsBudgetExceeded(budget))
             return null;
 
         int sellUid = GetActionUid(topItem);
         if (sellUid < 0 || !built.UidToOperatorName.TryGetValue(sellUid, out string? opName))
             return null;
 
-        var simReq = built.Request.DeepClone().AsObject();
-        var simBoard = simReq["board"]?.AsArray() ?? new JsonArray();
-        var simBench = simReq["bench"]?.AsArray() ?? new JsonArray();
-        var simBag = simReq["bag"]?.AsArray() ?? new JsonArray();
-        var simShop = simReq["shop"]?.AsArray() ?? new JsonArray();
-        var simFielded = simReq["fielded"]?.AsArray() ?? new JsonArray();
-        var simBenched = simReq["benched"]?.AsArray() ?? new JsonArray();
-        simReq["board"] = simBoard;
-        simReq["bench"] = simBench;
-        simReq["bag"] = simBag;
-        simReq["shop"] = simShop;
-        simReq["fielded"] = simFielded;
-        simReq["benched"] = simBenched;
-
-        var soldPiece = FindAndRemoveByUid(simBoard, sellUid) ?? FindAndRemoveByUid(simBench, sellUid);
-        if (soldPiece is null)
+        var ctx = LookaheadState.Create(built);
+        var soldPiece = FindAndRemoveByUid(ctx.SimBoard, sellUid) ?? FindAndRemoveByUid(ctx.SimBench, sellUid);
+        if (soldPiece is null || HasItems(soldPiece))
             return null;
 
         bool? soldElite = soldPiece["elite"] is JsonValue ev && ev.TryGetValue<bool>(out bool eb) ? eb : null;
         if (metadata.ResolveSellPrice(opName, soldElite) is not int sellPrice)
             return null;
 
-        if (simReq["money"] is JsonValue mv && mv.TryGetValue<int>(out int curMoney))
-            simReq["money"] = curMoney + sellPrice;
-        int sells = simReq["sells"] is JsonValue sv && sv.TryGetValue<int>(out int curSells) ? curSells : 0;
-        simReq["sells"] = sells + 1;
-        IncrementSteps(simReq);
+        if (ctx.SimReq["money"] is JsonValue mv && mv.TryGetValue<int>(out int curMoney))
+            ctx.SimReq["money"] = curMoney + sellPrice;
+        int sells = ctx.SimReq["sells"] is JsonValue sv && sv.TryGetValue<int>(out int curSells) ? curSells : 0;
+        ctx.SimReq["sells"] = sells + 1;
+        IncrementSteps(ctx.SimReq);
 
-        var unknownBenchSet = ReadIntSet(simReq["unknown_bench"]);
-        var unknownBagSet = ReadIntSet(simReq["unknown_bag"]);
-        var fieldedSet = ReadIntSet(simFielded);
-        var benchedSet = ReadIntSet(simBenched);
-        RemoveUidFromArray(simFielded, fieldedSet, sellUid);
-        RemoveUidFromArray(simBenched, benchedSet, sellUid);
+        RemoveUidFromArray(ctx.SimFielded, ctx.FieldedSet, sellUid);
+        RemoveUidFromArray(ctx.SimBenched, ctx.BenchedSet, sellUid);
+        ctx.UidToName.Remove(sellUid);
 
-        int? deployCap = simReq["cap"] is JsonValue capVal && capVal.TryGetValue<int>(out int parsedCap)
-            ? parsedCap
-            : null;
+        var (planSteps, faulted) = RunLookaheadLoop(
+            ctx, built, callEngine, isStale, budget, maxLookaheadSteps, "Sell lookahead", tracker: null);
+        engineFaulted = faulted;
+        return planSteps is { Count: > 0 } ? planSteps.ToArray() : null;
+    }
 
-        var simUidToName = new Dictionary<int, string>(built.UidToOperatorName);
-        simUidToName.Remove(sellUid);
-        var simBagUidToName = new Dictionary<int, string>(built.UidToBagName);
-        var simShopIdxToName = new Dictionary<int, string>(built.ShopIdxToCardName);
-        var simShopIdxToKind = new Dictionary<int, string>();
-        var simShopIdxToPrice = new Dictionary<int, int>();
-        foreach (var node in simShop)
-        {
-            if (node is not JsonObject obj
-                || obj["idx"] is not JsonValue iv || !iv.TryGetValue<int>(out int idx))
-                continue;
-            if (obj["kind"]?.GetValue<string>() is string k)
-                simShopIdxToKind[idx] = k;
-            if (obj["price"] is JsonValue pv && pv.TryGetValue<int>(out int p) && p >= 0)
-                simShopIdxToPrice[idx] = p;
-        }
-
-        int nextOpUid = SimBoughtOperatorUidBase;
-        int nextBagUid = SimBoughtBagUidBase;
-        var planSteps = new List<ShopAdviceStep>(maxLookaheadSteps);
-
-        for (int step = 0; step < maxLookaheadSteps; step++)
-        {
-            if (isStale?.Invoke() == true)
-                return null;
-
-            JsonElement nextRank;
-            try { nextRank = callEngine(simReq); }
-            catch (Exception ex) when (ex is IOException or JsonException or InvalidOperationException or TimeoutException)
-            {
-                AppLogger.Error("AlphaArk", $"Sell lookahead rank failed at step {step + 1}: {ex.Message}");
-                break;
-            }
-
-            var nextRanked = SortRanked(nextRank);
-            if (nextRanked.Length == 0)
-                break;
-
-            var nextTop = nextRanked[0];
-            string nextRawKind = GetActionKind(nextTop);
-            var (stepKind, _, _, stepLabel) = DescribeAction(
-                nextTop,
-                built.AlphaIdxToPhysicalSlot,
-                simShopIdxToName,
-                simUidToName,
-                simBagUidToName);
-            planSteps.Add(new ShopAdviceStep(stepKind, stepLabel));
-
-            if (nextRawKind == "field")
-            {
-                int uid = GetActionUid(nextTop);
-                if (!TryApplyFieldStep(simReq, simBoard, simBench, simFielded, fieldedSet, deployCap, uid))
-                    break;
-            }
-            else if (nextRawKind == "bench")
-            {
-                int uid = GetActionUid(nextTop);
-                if (!TryApplyBenchStep(simReq, simBoard, simBench, simBenched, benchedSet, unknownBenchSet, uid))
-                    break;
-            }
-            else if (nextRawKind == "equip")
-            {
-                int itemUid = nextTop.TryGetProperty("item", out var iEl) && iEl.ValueKind == JsonValueKind.Number ? iEl.GetInt32() : -1;
-                int targetUid = nextTop.TryGetProperty("target", out var tEl) && tEl.ValueKind == JsonValueKind.Number ? tEl.GetInt32() : -1;
-                if (!TryApplyEquipStep(simReq, simBag, simBoard, simBench, itemUid, targetUid))
-                    break;
-            }
-            else if (nextRawKind == "buy")
-            {
-                int nextIdx = GetActionIdx(nextTop);
-                if (nextIdx < 0
-                    || !simShopIdxToKind.TryGetValue(nextIdx, out string? nextCardKind)
-                    || !simShopIdxToName.TryGetValue(nextIdx, out string? nextCardName))
-                    break;
-                var nextCardObj = FindShopCardByIdx(simShop, nextIdx);
-                int? nextPrice = ResolveAuthoritativeCardPrice("buy", nextTop, nextCardObj);
-                if (nextPrice is not int resolvedNextPrice)
-                    break;
-
-                ApplyBuyEconomyAndShop(
-                    simReq, simShop, simShopIdxToName, simShopIdxToKind, simShopIdxToPrice,
-                    "buy", nextIdx, resolvedNextPrice);
-
-                var nextAcq = TryApplyCardAcquisition(
-                    nextCardKind, nextCardName,
-                    simBoard, simBench, simBag,
-                    simFielded, simBenched, fieldedSet, benchedSet,
-                    unknownBenchSet, unknownBagSet,
-                    simUidToName, simBagUidToName,
-                    ref nextOpUid, ref nextBagUid);
-                if (!nextAcq.Succeeded)
-                    break;
-            }
-            else
-            {
-                break;
-            }
-        }
-
-        return planSteps.Count > 0 ? planSteps.ToArray() : null;
+    private enum EquipStepResult
+    {
+        Applied,
+        Failed,
+        SlotsFull
     }
 
     private readonly record struct CardAcquisitionResult(
         bool Succeeded,
+        bool DriftAborted,
         int NormalCountBeforeBuy,
         bool Merged,
         int TrackedUid,
         string? TrackedZone,
         int TrackedBagUid);
+
+    private static bool HasItems(JsonObject unit) =>
+        unit["items"] is JsonArray items && items.Count > 0;
 
     private static JsonObject? FindShopCardByIdx(JsonArray? shop, int idx)
     {
@@ -477,68 +436,52 @@ internal sealed partial class AlphaArkShopPolicy
         return null;
     }
 
-    private static void ApplyBuyEconomyAndShop(
-        JsonObject simReq,
-        JsonArray simShop,
-        Dictionary<int, string> simShopIdxToName,
-        Dictionary<int, string> simShopIdxToKind,
-        Dictionary<int, int> simShopIdxToPrice,
-        string actionKind,
-        int alphaIdx,
-        int price)
+    private static bool TryApplyBuyEconomyAndShop(
+        LookaheadState ctx, string actionKind, int alphaIdx, int price)
     {
-        if (simReq["money"] is JsonValue mv && mv.TryGetValue<int>(out int money))
-            simReq["money"] = Math.Max(0, money - price);
+        if (ctx.SimReq["money"] is JsonValue mv && mv.TryGetValue<int>(out int money))
+        {
+            if (money < price)
+                return false;
+            ctx.SimReq["money"] = money - price;
+        }
 
-        IncrementSteps(simReq);
+        IncrementSteps(ctx.SimReq);
         if (actionKind == "buy")
         {
-            int buys = simReq["buys"] is JsonValue bv && bv.TryGetValue<int>(out int curBuys) ? curBuys : 0;
-            simReq["buys"] = buys + 1;
-            for (int i = simShop.Count - 1; i >= 0; i--)
+            int buys = ctx.SimReq["buys"] is JsonValue bv && bv.TryGetValue<int>(out int curBuys) ? curBuys : 0;
+            ctx.SimReq["buys"] = buys + 1;
+            for (int i = ctx.SimShop.Count - 1; i >= 0; i--)
             {
-                if (simShop[i] is JsonObject obj && obj["idx"] is JsonValue iv && iv.TryGetValue<int>(out int curIdx) && curIdx == alphaIdx)
+                if (ctx.SimShop[i] is JsonObject obj && obj["idx"] is JsonValue iv && iv.TryGetValue<int>(out int curIdx) && curIdx == alphaIdx)
                 {
-                    simShop.RemoveAt(i);
+                    ctx.SimShop.RemoveAt(i);
                     break;
                 }
             }
-            simShopIdxToName.Remove(alphaIdx);
-            simShopIdxToKind.Remove(alphaIdx);
-            simShopIdxToPrice.Remove(alphaIdx);
+            ctx.ShopIdxToName.Remove(alphaIdx);
+            ctx.ShopIdxToKind.Remove(alphaIdx);
         }
         else
         {
-            simReq["promo"] = false;
-            simShop.Clear();
-            simReq.Remove("width");
-            simShopIdxToName.Clear();
-            simShopIdxToKind.Clear();
-            simShopIdxToPrice.Clear();
+            ctx.SimReq["promo"] = false;
+            ctx.SimShop.Clear();
+            ctx.SimReq.Remove("width");
+            ctx.ShopIdxToName.Clear();
+            ctx.ShopIdxToKind.Clear();
         }
+        return true;
     }
 
     private static CardAcquisitionResult TryApplyCardAcquisition(
+        LookaheadState ctx,
         string cardKind,
-        string cardName,
-        JsonArray simBoard,
-        JsonArray simBench,
-        JsonArray simBag,
-        JsonArray simFielded,
-        JsonArray simBenched,
-        HashSet<int> fieldedSet,
-        HashSet<int> benchedSet,
-        HashSet<int> unknownBenchSet,
-        HashSet<int> unknownBagSet,
-        Dictionary<int, string> simUidToName,
-        Dictionary<int, string> simBagUidToName,
-        ref int nextOpUid,
-        ref int nextBagUid)
+        string cardName)
     {
         if (cardKind == "operator")
         {
-            var boardNormals = FindNormalCopies(simBoard, cardName);
-            var benchNormals = FindNormalCopies(simBench, cardName);
+            var boardNormals = FindNormalCopies(ctx.SimBoard, cardName);
+            var benchNormals = FindNormalCopies(ctx.SimBench, cardName);
             int normalCount = boardNormals.Count + benchNormals.Count;
 
             if (normalCount >= 2)
@@ -572,29 +515,33 @@ internal sealed partial class AlphaArkShopPolicy
                     consumeFromBench = true;
                 }
 
+                // Abort rather than silently dropping equipment carried by the consumed copy.
+                if (HasItems(consumeTarget))
+                    return new(false, true, normalCount, false, -1, null, -1);
+
                 upgradeTarget["elite"] = true;
                 int trackedUid = upgradeTarget["uid"] is JsonValue tuv && tuv.TryGetValue<int>(out int tUid) ? tUid : -1;
                 int consumedUid = consumeTarget["uid"] is JsonValue cuv && cuv.TryGetValue<int>(out int cUid) ? cUid : -1;
                 if (consumeFromBench)
-                    simBench.Remove(consumeTarget);
+                    ctx.SimBench.Remove(consumeTarget);
                 else
-                    simBoard.Remove(consumeTarget);
+                    ctx.SimBoard.Remove(consumeTarget);
 
                 if (consumedUid >= 0)
                 {
-                    RemoveUidFromArray(simFielded, fieldedSet, consumedUid);
-                    RemoveUidFromArray(simBenched, benchedSet, consumedUid);
+                    RemoveUidFromArray(ctx.SimFielded, ctx.FieldedSet, consumedUid);
+                    RemoveUidFromArray(ctx.SimBenched, ctx.BenchedSet, consumedUid);
                 }
 
-                return new(true, normalCount, true, trackedUid, trackedZone, -1);
+                return new(true, false, normalCount, true, trackedUid, trackedZone, -1);
             }
 
-            int freeSlot = FindFirstFreeSlot(simBench, BenchSlots, unknownBenchSet);
+            int freeSlot = FindFirstFreeSlot(ctx.SimBench, BenchSlots, ctx.UnknownBenchSet);
             if (freeSlot < 0)
-                return new(false, normalCount, false, -1, null, -1);
+                return new(false, false, normalCount, false, -1, null, -1);
 
-            int newUid = nextOpUid++;
-            simBench.Add(new JsonObject
+            int newUid = ctx.NextOpUid++;
+            ctx.SimBench.Add(new JsonObject
             {
                 ["name"] = cardName,
                 ["uid"] = newUid,
@@ -602,23 +549,23 @@ internal sealed partial class AlphaArkShopPolicy
                 ["slot"] = freeSlot,
                 ["elite"] = false
             });
-            simUidToName[newUid] = cardName;
-            return new(true, normalCount, false, newUid, "bench", -1);
+            ctx.UidToName[newUid] = cardName;
+            return new(true, false, normalCount, false, newUid, "bench", -1);
         }
 
-        int freeBagSlot = FindFirstFreeSlot(simBag, BagSlots, unknownBagSet);
+        int freeBagSlot = FindFirstFreeSlot(ctx.SimBag, BagSlots, ctx.UnknownBagSet);
         if (freeBagSlot < 0)
-            return new(false, 0, false, -1, null, -1);
+            return new(false, false, 0, false, -1, null, -1);
 
-        int newBagUid = nextBagUid++;
-        simBag.Add(new JsonObject
+        int newBagUid = ctx.NextBagUid++;
+        ctx.SimBag.Add(new JsonObject
         {
             ["uid"] = newBagUid,
             ["name"] = cardName,
             ["slot"] = freeBagSlot
         });
-        simBagUidToName[newBagUid] = cardName;
-        return new(true, 0, false, -1, null, newBagUid);
+        ctx.BagUidToName[newBagUid] = cardName;
+        return new(true, false, 0, false, -1, null, newBagUid);
     }
 
     private static List<JsonObject> FindNormalCopies(JsonArray zone, string cardName)
@@ -647,33 +594,31 @@ internal sealed partial class AlphaArkShopPolicy
         }
     }
 
-    private static bool TryApplyEquipStep(
-        JsonObject simReq,
-        JsonArray simBag,
-        JsonArray simBoard,
-        JsonArray simBench,
-        int itemUid,
-        int targetUid)
+    private static EquipStepResult TryApplyEquipStep(
+        JsonObject simReq, JsonArray simBag, JsonArray simBoard, JsonArray simBench, int itemUid, int targetUid)
     {
         if (itemUid < 0 || targetUid < 0)
-            return false;
+            return EquipStepResult.Failed;
 
         var target = FindByUid(simBoard, targetUid) ?? FindByUid(simBench, targetUid);
         if (target is null)
-            return false;
+            return EquipStepResult.Failed;
+
+        var items = target["items"] as JsonArray ?? new JsonArray();
+        if (items.Count >= MaxOperatorEquipSlots)
+            return EquipStepResult.SlotsFull;
 
         var bagItem = FindAndRemoveByUid(simBag, itemUid);
         if (bagItem is null || bagItem["name"]?.GetValue<string>() is not string itemName)
-            return false;
+            return EquipStepResult.Failed;
 
-        var items = target["items"] as JsonArray ?? new JsonArray();
         target["items"] = items;
         var equipped = new JsonObject { ["name"] = itemName };
         if (bagItem["elite"] is JsonValue ev && ev.TryGetValue<bool>(out bool isElite))
             equipped["elite"] = isElite;
         items.Add(equipped);
         IncrementSteps(simReq);
-        return true;
+        return EquipStepResult.Applied;
     }
 
     private static JsonObject? FindByUid(JsonArray array, int uid)
